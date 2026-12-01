@@ -14,9 +14,12 @@ def _ok(saida="", erro="", codigo=0):
 def _runner(monkeypatch, fn):
     chamadas = []
 
-    def falso(args):
+    def falso(args, timeout=None):
         chamadas.append(list(args))
+        falso.timeouts.append(timeout)
         return fn(args)
+
+    falso.timeouts = []
 
     monkeypatch.setattr(baixar, "_rodar", falso)
     return chamadas
@@ -109,3 +112,104 @@ def test_trecho_baixa_com_folga(monkeypatch, tmp_path):
     assert r == tmp_path / "trechos" / "01.mp4"
     i = chamadas[0].index("--download-sections")
     assert chamadas[0][i + 1] == "*0:00:00-0:00:32"
+
+
+def test_info_usa_no_playlist_e_timeout(monkeypatch, tmp_path):
+    d = {"id": "abc", "title": "T", "webpage_url": "https://y/abc", "extractor_key": "Youtube"}
+    vistos = []
+
+    def falso(args, timeout=None):
+        vistos.append((list(args), timeout))
+        return _ok(json.dumps(d))
+
+    monkeypatch.setattr(baixar, "_rodar", falso)
+    baixar.baixar_info("https://www.youtube.com/watch?v=abc&list=RDabc", tmp_path)
+    args, timeout = vistos[0]
+    assert "--no-playlist" in args and timeout == 120
+
+
+@pytest.mark.parametrize("dados,trecho", [
+    ({"id": "x", "live_status": "post_live"}, "replay ainda está sendo processado"),
+    ({"id": "x", "live_status": "is_upcoming"}, "ainda não começou"),
+    ({"id": "x", "is_upcoming": True}, "ainda não começou"),
+])
+def test_live_sem_replay_ou_futura_recusada(monkeypatch, tmp_path, dados, trecho):
+    _runner(monkeypatch, lambda a: _ok(json.dumps(dados)))
+    with pytest.raises(ErroDownload) as e:
+        baixar.baixar_info("https://youtube.com/watch?v=x", tmp_path)
+    assert trecho in str(e.value)
+
+
+def test_timeout_vira_erro_em_portugues(monkeypatch):
+    def lento(*a, **k):
+        raise subprocess.TimeoutExpired(cmd="yt-dlp", timeout=120)
+
+    monkeypatch.setattr(baixar.subprocess, "run", lento)
+    with pytest.raises(ErroDownload) as e:
+        baixar._rodar(["-J", "l"], timeout=120)
+    assert "demorou demais" in str(e.value)
+
+
+def test_rodar_nao_esconde_avisos(monkeypatch):
+    vistos = {}
+
+    def falso(cmd, **k):
+        vistos["cmd"] = cmd
+        vistos["timeout"] = k.get("timeout")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(baixar.subprocess, "run", falso)
+    baixar._rodar(["-J", "l"], timeout=7)
+    assert "--no-warnings" not in vistos["cmd"] and vistos["timeout"] == 7
+
+
+def test_aviso_aparece_no_erro(monkeypatch, tmp_path):
+    erro = ("WARNING: [youtube] YouTube extraction without a JS runtime has been deprecated\n"
+            "[youtube] x: Downloading webpage\n"
+            "ERROR: [youtube] x: Requested format is not available")
+    _runner(monkeypatch, lambda a: _ok(erro=erro, codigo=1))
+    with pytest.raises(ErroDownload) as e:
+        baixar.baixar_audio({"link": "l"}, tmp_path)
+    msg = str(e.value)
+    assert "JS runtime" in msg and "Requested format" in msg and "Downloading webpage" not in msg
+    assert "deno" in msg
+
+
+def test_timeouts_por_tipo(monkeypatch, tmp_path):
+    def fn(a):
+        if "--download-sections" in a:
+            (tmp_path / "trechos" / "01.mp4").write_bytes(b"x" * 200000)
+        else:
+            (tmp_path / "audio.m4a").write_bytes(b"x")
+        return _ok()
+
+    vistos = []
+
+    def falso(args, timeout=None):
+        vistos.append(timeout)
+        return fn(args)
+
+    monkeypatch.setattr(baixar, "_rodar", falso)
+    baixar.baixar_audio({"link": "l"}, tmp_path)
+    baixar.baixar_chat({"link": "l", "site": "Youtube"}, tmp_path)
+    baixar.baixar_trecho({"link": "l"}, tmp_path, 1, 1.0, 30.0)
+    assert vistos == [3 * 3600, 30 * 60, 30 * 60]
+
+
+def test_trecho_remux_mp4(monkeypatch, tmp_path):
+    def fn(a):
+        (tmp_path / "trechos" / "01.mp4").write_bytes(b"x" * 200000)
+        return _ok()
+
+    chamadas = _runner(monkeypatch, fn)
+    baixar.baixar_trecho({"link": "l"}, tmp_path, 1, 1.0, 30.0)
+    i = chamadas[0].index("--remux-video")
+    assert chamadas[0][i + 1] == "mp4"
+
+
+def test_chat_que_demora_nao_para_o_trabalho(monkeypatch, tmp_path):
+    def lento(args, timeout=None):
+        raise ErroDownload("O download demorou demais")
+
+    monkeypatch.setattr(baixar, "_rodar", lento)
+    assert baixar.baixar_chat({"link": "l", "site": "Youtube"}, tmp_path) == []

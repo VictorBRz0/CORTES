@@ -14,28 +14,49 @@ MARGEM = 2.0  # segundos de folga em cada lado do trecho
 FORMATO_AUDIO = "ba[abr<=70][format_id!*=drc][protocol^=http]/ba[format_id!*=drc][protocol^=http]/ba[format_id!*=drc]/ba/w"
 FORMATO_VIDEO = "bv*[height<=1080][fps<=30]+ba/bv*[height<=1080]+ba/b[height<=1080]/b"
 
+# Limites de tempo de cada chamada ao yt-dlp (segundos)
+TEMPO_INFO = 120
+TEMPO_AUDIO = 3 * 3600
+TEMPO_TRECHO = 30 * 60
+TEMPO_CHAT = 30 * 60
+
 
 class ErroDownload(Exception):
     """Erro de download, com mensagem em portugues."""
 
 
-def _rodar(args: list[str]) -> subprocess.CompletedProcess:
-    """Chama o yt-dlp como modulo. Unico ponto de subprocess (os testes trocam esta funcao)."""
-    cmd = [sys.executable, "-m", "yt_dlp", "--no-warnings"]
+def _rodar(args: list[str], timeout: float | None = None) -> subprocess.CompletedProcess:
+    """Chama o yt-dlp como modulo. Unico ponto de subprocess (os testes trocam esta funcao).
+
+    Os avisos do yt-dlp vao para o stderr (o stdout do -J continua JSON puro) e entram na
+    mensagem de erro mostrada na pagina.
+    """
+    cmd = [sys.executable, "-m", "yt_dlp"]
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg:
         cmd += ["--ffmpeg-location", ffmpeg]
     cmd += list(args)
     env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+                              timeout=timeout)
+    except subprocess.TimeoutExpired:
+        minutos = max(1, round((timeout or 0) / 60))
+        raise ErroDownload("O download demorou demais (mais de %d min) e foi interrompido. "
+                           "Verifique a internet e tente de novo." % minutos)
     except OSError as e:
         return subprocess.CompletedProcess(cmd, 127, "", str(e))
 
 
-def _ytdlp(args: list[str], cookies: str | None) -> subprocess.CompletedProcess:
+def _ytdlp(args: list[str], cookies: str | None, timeout: float) -> subprocess.CompletedProcess:
     pre = ["--cookies-from-browser", cookies] if cookies else []
-    return _rodar(pre + list(args))
+    return _rodar(pre + list(args), timeout=timeout)
+
+
+def _resumo_stderr(erro: str) -> str:
+    """Fica so com as linhas de aviso e erro (sem o progresso); se nao houver nenhuma, tudo."""
+    linhas = [l for l in erro.splitlines() if l.startswith(("WARNING", "ERROR"))]
+    return ("\n".join(linhas) if linhas else erro)[-800:]
 
 
 def _erro_de(r: subprocess.CompletedProcess, o_que: str) -> ErroDownload:
@@ -46,12 +67,15 @@ def _erro_de(r: subprocess.CompletedProcess, o_que: str) -> ErroDownload:
     if any(t in baixo for t in ("sign in", "log in", "login", "confirm your age", "age-restricted", "confirm you", "private video", "members-only")):
         return ErroDownload("O site pede login ou confirmação de idade. Abra o navegador logado no site e "
                             "escolha o navegador em cookies (por exemplo, chrome).")
-    return ErroDownload("Não consegui %s:\n%s" % (o_que, erro[-800:]))
+    dica = ""
+    if "js runtime" in baixo or "javascript runtime" in baixo or "n challenge" in baixo:
+        dica = "\n\nDica: o YouTube agora exige o deno. Rode de novo o instalar.command (ou: brew install deno)."
+    return ErroDownload("Não consegui %s:\n%s%s" % (o_que, _resumo_stderr(erro), dica))
 
 
 def baixar_info(link: str, pasta: Path, cookies: str | None = None) -> dict:
     pasta = Path(pasta)
-    r = _ytdlp(["-J", "--skip-download", link], cookies)
+    r = _ytdlp(["-J", "--skip-download", "--no-playlist", link], cookies, TEMPO_INFO)
     if r.returncode:
         raise _erro_de(r, "ler o vídeo")
     try:
@@ -62,6 +86,10 @@ def baixar_info(link: str, pasta: Path, cookies: str | None = None) -> dict:
         raise ErroDownload("Esse link é de uma playlist ou canal. Envie o link de um único vídeo.")
     if d.get("is_live") is True or d.get("live_status") == "is_live":
         raise ErroDownload("Essa live ainda não terminou. Espere ela acabar e o replay aparecer.")
+    if d.get("is_upcoming") is True or d.get("live_status") == "is_upcoming":
+        raise ErroDownload("Essa live ainda não começou.")
+    if d.get("live_status") == "post_live":
+        raise ErroDownload("A live acabou agora e o replay ainda está sendo processado. Tente de novo mais tarde.")
     info = {"id": d.get("id"), "titulo": d.get("title"), "canal": d.get("channel") or d.get("uploader"),
             "duracao": d.get("duration"), "link": d.get("webpage_url") or link, "site": d.get("extractor_key"),
             "lingua": (d.get("language") or "")[:2] or None, "visualizacoes": d.get("view_count")}
@@ -80,7 +108,7 @@ def baixar_audio(info: dict, pasta: Path, cookies: str | None = None) -> Path:
     if pronto:
         return pronto[0]
     pasta.mkdir(parents=True, exist_ok=True)
-    r = _ytdlp(["-f", FORMATO_AUDIO, "-o", str(pasta / "audio.%(ext)s"), info["link"]], cookies)
+    r = _ytdlp(["-f", FORMATO_AUDIO, "-o", str(pasta / "audio.%(ext)s"), info["link"]], cookies, TEMPO_AUDIO)
     pronto = _prontos(pasta, "audio.*")
     if r.returncode or not pronto:
         raise _erro_de(r, "baixar o áudio")
@@ -117,8 +145,11 @@ def baixar_chat(info: dict, pasta: Path, cookies: str | None = None) -> list[flo
     if not _arquivos_de_chat(pasta):
         pasta.mkdir(parents=True, exist_ok=True)
         lingua = {"Youtube": "live_chat", "TwitchVod": "rechat"}.get(info.get("site") or "", "live_chat")
-        _ytdlp(["--skip-download", "--write-subs", "--sub-langs", lingua,
-                "-o", str(pasta / "chat"), info["link"]], cookies)  # melhor esforco: nunca para o trabalho
+        try:  # melhor esforco: chat que falha ou demora nunca para o trabalho
+            _ytdlp(["--skip-download", "--write-subs", "--sub-langs", lingua,
+                    "-o", str(pasta / "chat"), info["link"]], cookies, TEMPO_CHAT)
+        except ErroDownload:
+            pass
     return _tempos(pasta)
 
 
@@ -139,8 +170,8 @@ def baixar_trecho(info: dict, pasta: Path, n: int, ini: float, fim: float, cooki
     a, b = max(0.0, ini - MARGEM), fim + MARGEM
     secao = "*%s-%s" % (_relogio(math.floor(a)), _relogio(math.ceil(b)))
     r = _ytdlp(["-f", FORMATO_VIDEO, "--download-sections", secao, "--force-keyframes-at-cuts",
-                "--merge-output-format", "mp4", "-o", str(destino_dir / ("%02d.%%(ext)s" % n)), info["link"]],
-               cookies)
+                "--merge-output-format", "mp4", "--remux-video", "mp4", "-o", str(destino_dir / ("%02d.%%(ext)s" % n)), info["link"]],
+               cookies, TEMPO_TRECHO)
     if r.returncode or not destino.exists():
         raise _erro_de(r, "baixar o trecho %d" % n)
     return destino
