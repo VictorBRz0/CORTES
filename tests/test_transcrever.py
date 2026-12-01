@@ -167,3 +167,109 @@ def test_partir_audio(tmp_path):
     pedacos = t.partir_audio(src, tmp_path / "p")
     assert [d for _, d in pedacos] == [0, 1200, 2400]
     assert all(p.suffix == ".flac" and p.exists() for p, _ in pedacos)
+
+
+def _dois_pedacos(monkeypatch, tmp_path):
+    p = tmp_path / "pedacos"
+    p.mkdir(exist_ok=True)
+    a1, a2 = p / "pedaco_000.flac", p / "pedaco_001.flac"
+    a1.write_bytes(b"1")
+    a2.write_bytes(b"2")
+    monkeypatch.setattr(t, "partir_audio", lambda *a, **k: [(a1, 0.0), (a2, 1200.0)])
+    return a1, a2
+
+
+def test_429_esgotado_salva_pedacos_e_rerun_reaproveita(monkeypatch, tmp_path):
+    _dois_pedacos(monkeypatch, tmp_path)
+    chamadas = []
+
+    def limite(req):
+        chamadas.append(req)
+        if len(chamadas) == 1:
+            return httpx.Response(200, json=_resposta())
+        return httpx.Response(429, headers={"retry-after": "600"})
+
+    with pytest.raises(t.ErroTranscricao) as e:
+        t.transcrever(_audio_falso(tmp_path), tmp_path, _cfg(), cliente=_cliente(limite))
+    msg = str(e.value)
+    assert "Limite de uso do Groq atingido" in msg and "Já salvei o que foi transcrito" in msg
+    assert "cerca de 10 min" in msg
+    assert (tmp_path / "pedacos" / "pedaco_000.json").exists()
+    assert not (tmp_path / "pedacos" / "pedaco_001.json").exists()
+
+    depois = []
+
+    def ok(req):
+        depois.append(req)
+        return httpx.Response(200, json=_resposta(ini=2.0))
+
+    r = t.transcrever(_audio_falso(tmp_path), tmp_path, _cfg(), cliente=_cliente(ok))
+    assert len(depois) == 1  # só o pedaço que faltava
+    assert [p.ini for p in r.palavras()] == [1.0, 1.5, 1202.0, 1202.5]
+
+
+def test_cache_de_pedaco_depende_de_transcritor_e_lingua(monkeypatch, tmp_path):
+    _dois_pedacos(monkeypatch, tmp_path)
+    chamadas = []
+
+    def handler(req):
+        chamadas.append(req)
+        return httpx.Response(200, json=_resposta())
+
+    t.transcrever(_audio_falso(tmp_path), tmp_path, _cfg("groq"), cliente=_cliente(handler))
+    (tmp_path / "transcricao.json").unlink()
+    t.transcrever(_audio_falso(tmp_path), tmp_path, _cfg("groq"), cliente=_cliente(handler))
+    assert len(chamadas) == 2  # tudo do cache dos pedaços
+    (tmp_path / "transcricao.json").unlink()
+    t.transcrever(_audio_falso(tmp_path), tmp_path, _cfg("openai"), cliente=_cliente(handler))
+    assert len(chamadas) == 4
+    (tmp_path / "transcricao.json").unlink()
+    t.transcrever(_audio_falso(tmp_path), tmp_path, _cfg("openai"), lingua="en", cliente=_cliente(handler))
+    assert len(chamadas) == 6
+
+
+def test_respeita_retry_after_com_teto(monkeypatch, tmp_path, sem_espera):
+    monkeypatch.setattr(t, "partir_audio", lambda *a, **k: [(_audio_falso(tmp_path), 0.0)])
+    respostas = [httpx.Response(429, headers={"retry-after": "7"}),
+                 httpx.Response(429, headers={"retry-after": "250"}),
+                 httpx.Response(200, json=_resposta())]
+    chamadas = []
+
+    def handler(req):
+        chamadas.append(req)
+        return respostas[len(chamadas) - 1]
+
+    t.transcrever(_audio_falso(tmp_path), tmp_path, _cfg(), cliente=_cliente(handler))
+    assert sem_espera == [7, 60]
+
+
+def test_cache_corrompido_e_refeito(monkeypatch, tmp_path):
+    a1, _ = _dois_pedacos(monkeypatch, tmp_path)
+    (tmp_path / "transcricao.json").write_text('{"lingua": "pt", "segm', encoding="utf-8")
+    (tmp_path / "pedacos" / "pedaco_000.json").write_text("{lixo", encoding="utf-8")
+    chamadas = []
+
+    def handler(req):
+        chamadas.append(req)
+        return httpx.Response(200, json=_resposta())
+
+    r = t.transcrever(_audio_falso(tmp_path), tmp_path, _cfg(), cliente=_cliente(handler))
+    assert len(chamadas) == 2 and len(r.palavras()) == 4
+    assert Transcricao.from_json((tmp_path / "transcricao.json").read_text(encoding="utf-8")).lingua == "pt"
+    assert json.loads((tmp_path / "pedacos" / "pedaco_000.json").read_text(encoding="utf-8"))
+
+
+def test_gravacao_atomica(monkeypatch, tmp_path):
+    monkeypatch.setattr(t, "partir_audio", lambda *a, **k: [(_audio_falso(tmp_path), 0.0)])
+    trocas = []
+    original = t.os.replace
+
+    def espia(a, b):
+        trocas.append((str(a), str(b)))
+        return original(a, b)
+
+    monkeypatch.setattr(t.os, "replace", espia)
+    t.transcrever(_audio_falso(tmp_path), tmp_path, _cfg(),
+                  cliente=_cliente(lambda req: httpx.Response(200, json=_resposta())))
+    assert any(b.endswith("transcricao.json") and a != b for a, b in trocas)
+    assert not list(tmp_path.glob("*.tmp"))

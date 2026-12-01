@@ -1,6 +1,9 @@
 """Transcricao por API (Groq ou OpenAI), em pedacos, com tempos por palavra."""
 from __future__ import annotations
 
+import json
+import math
+import os
 import re
 import shutil
 import subprocess
@@ -15,6 +18,11 @@ from cortes.tipos import Palavra, Segmento, Transcricao
 
 LIMITE_BYTES = 24 * 1024 * 1024
 TENTATIVAS_EXTRAS = 4
+ESPERA_MAXIMA = 60.0  # teto de cada espera entre tentativas (s)
+DESISTIR_SE_ESPERA = 300.0  # Retry-After maior que isso: nao adianta insistir agora
+ESPERA_PADRAO_LIMITE = 15 * 60  # palpite quando o servico nao diz quanto esperar
+
+_NOMES = {"groq": "do Groq", "openai": "da OpenAI"}
 
 _DESTINOS = {
     "groq": ("https://api.groq.com/openai/v1/audio/transcriptions", "whisper-large-v3-turbo"),
@@ -31,6 +39,29 @@ _LINGUAS = {
 
 class ErroTranscricao(Exception):
     """Erro de transcricao, com mensagem em portugues (nunca contem a chave)."""
+
+
+class _LimiteAtingido(ErroTranscricao):
+    def __init__(self, transcritor: str, espera_s: float | None):
+        minutos = max(1, math.ceil((espera_s or ESPERA_PADRAO_LIMITE) / 60))
+        super().__init__(
+            "Limite de uso %s atingido. Já salvei o que foi transcrito; tente de novo em cerca de %d min."
+            % (_NOMES.get(transcritor, "do transcritor"), minutos)
+        )
+
+
+def _gravar_atomico(caminho: Path, texto: str) -> None:
+    """Grava num arquivo temporario e troca de nome: nunca deixa um JSON pela metade."""
+    tmp = caminho.with_name(caminho.name + ".tmp")
+    tmp.write_text(texto, encoding="utf-8")
+    os.replace(tmp, caminho)
+
+
+def _retry_after(r: httpx.Response) -> float | None:
+    try:
+        return max(0.0, float(r.headers.get("retry-after", "")))
+    except ValueError:
+        return None
 
 
 def _dormir(segundos: float) -> None:
@@ -105,20 +136,26 @@ def _chamar(cliente: httpx.Client, cfg: Config, arquivo: Path, lingua: str | Non
         dados["language"] = lingua
     conteudo = arquivo.read_bytes()
     ultimo = "falha de conexão"
+    pedido: float | None = None  # Retry-After da ultima resposta
+    limitado = False
     for tentativa in range(TENTATIVAS_EXTRAS + 1):
         if tentativa:
-            _dormir(2 ** tentativa)
+            _dormir(min(ESPERA_MAXIMA, max(2 ** tentativa, pedido or 0)))
         try:
             r = cliente.post(
                 url, headers={"Authorization": f"Bearer {chave}"}, data=dados,
                 files={"file": (arquivo.name, conteudo, "audio/flac")},
             )
         except httpx.TransportError:
-            ultimo = "falha de conexão"
+            ultimo, pedido, limitado = "falha de conexão", None, False
             continue
         if r.status_code == 200:
             return r.json()
-        if r.status_code == 429 or r.status_code >= 500:
+        pedido = _retry_after(r)
+        limitado = r.status_code == 429
+        if limitado and pedido is not None and pedido > DESISTIR_SE_ESPERA:
+            raise _LimiteAtingido(cfg.transcritor, pedido)
+        if limitado or r.status_code >= 500:
             ultimo = f"serviço indisponível (HTTP {r.status_code})"
             continue
         if r.status_code in (401, 403):
@@ -126,6 +163,8 @@ def _chamar(cliente: httpx.Client, cfg: Config, arquivo: Path, lingua: str | Non
                 "A chave de API da transcrição foi recusada. Confira a chave no arquivo de configuração."
             )
         raise ErroTranscricao(f"A transcrição foi recusada pelo serviço (HTTP {r.status_code}).")
+    if limitado:
+        raise _LimiteAtingido(cfg.transcritor, pedido)
     raise ErroTranscricao(
         f"A transcrição falhou depois de várias tentativas: {ultimo}. Tente novamente mais tarde."
     )
@@ -153,6 +192,24 @@ def _montar(resp: dict, desloc: float) -> list[Segmento]:
     return segs
 
 
+def _pedaco(cliente: httpx.Client, cfg: Config, arq: Path, desloc: float, lingua: str | None) -> dict:
+    """Resposta da API para um pedaco, guardada em pedaco_NNN.json (um limite de uso no meio de
+    uma live longa nao joga fora o que ja foi pago)."""
+    guardado = arq.with_suffix(".json")
+    chave = {"transcritor": cfg.transcritor, "lingua": lingua or "", "deslocamento": desloc,
+             "bytes": arq.stat().st_size}
+    if guardado.exists():
+        try:
+            d = json.loads(guardado.read_text(encoding="utf-8"))
+            if d.get("chave") == chave and isinstance(d.get("resposta"), dict):
+                return d["resposta"]
+        except (ValueError, OSError, AttributeError):
+            pass  # corrompido: pede de novo
+    resp = _chamar(cliente, cfg, arq, lingua)
+    _gravar_atomico(guardado, json.dumps({"chave": chave, "resposta": resp}, ensure_ascii=False))
+    return resp
+
+
 def transcrever(
     audio: Path,
     pasta: Path,
@@ -165,7 +222,10 @@ def transcrever(
     pasta = Path(pasta)
     cache = pasta / "transcricao.json"
     if cache.exists():
-        return Transcricao.from_json(cache.read_text(encoding="utf-8"))
+        try:
+            return Transcricao.from_json(cache.read_text(encoding="utf-8"))
+        except (ValueError, KeyError, TypeError, OSError):
+            pass  # cache corrompido (ex.: o Mac desligou no meio da gravacao): refaz
 
     pedacos = partir_audio(audio, pasta / "pedacos")
     if any(p.stat().st_size > LIMITE_BYTES for p, _ in pedacos):
@@ -177,7 +237,7 @@ def transcrever(
         segmentos: list[Segmento] = []
         detectada = ""
         for i, (arq, desloc) in enumerate(pedacos):
-            resp = _chamar(cliente, cfg, arq, lingua)
+            resp = _pedaco(cliente, cfg, arq, desloc, lingua)
             detectada = detectada or _codigo_lingua(resp.get("language"))
             segmentos += _montar(resp, desloc)
             progresso((i + 1) / len(pedacos))
@@ -187,5 +247,5 @@ def transcrever(
 
     resultado = Transcricao(lingua=lingua or detectada or "pt", segmentos=segmentos)
     pasta.mkdir(parents=True, exist_ok=True)
-    cache.write_text(resultado.to_json(), encoding="utf-8")
+    _gravar_atomico(cache, resultado.to_json())
     return resultado
