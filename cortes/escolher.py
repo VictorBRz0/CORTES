@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 import re
 from importlib import resources
 from typing import Any
@@ -18,9 +19,25 @@ MAX_TITULO = 45
 MAX_POST = 300
 HASHTAGS_MIN, HASHTAGS_MAX = 4, 6
 
+log = logging.getLogger(__name__)
+
 _LINGUAS = {
     "pt": "português", "en": "inglês", "es": "espanhol", "fr": "francês", "de": "alemão",
     "it": "italiano", "ja": "japonês", "ko": "coreano", "zh": "chinês", "ru": "russo",
+}
+
+PERGUNTAS = {
+    "entende_em_3s": "Quem nunca viu o vídeo entende em três segundos?",
+    "comeca_na_frase_que_arma": "Começa na frase que arma a cena (não em 'então', 'aí', 'tipo')?",
+    "termina_no_ponto_alto": "Termina no ponto alto, sem a explicação que vem depois?",
+    "uma_ideia_so": "É uma ideia só?",
+}
+PONTOS = {  # campo: (máximo, critério) — a nota é a soma, calculada aqui
+    "pontos_3s": (30, "Os três primeiros segundos prendem."),
+    "sozinho": (25, "Se sustenta sozinho."),
+    "ponto_alto": (25, "Tem um ponto alto claro."),
+    "marca": (10, "Tem marca ALTO ou CHAT nas linhas do corte."),
+    "compartilhavel": (10, "Dá vontade de comentar ou mandar para alguém."),
 }
 
 _CAMPOS_TEXTO = {
@@ -42,14 +59,16 @@ FERRAMENTA_MOMENTOS = {
         "properties": {"momentos": {"type": "array", "items": {
             "type": "object",
             "additionalProperties": False,
-            "required": ["inicio", "fim", "nota", "tipo", "motivo", "titulo", "gancho", "post", "hashtags"],
+            "required": ["inicio", "fim", "tipo", "motivo", *PERGUNTAS, *PONTOS,
+                         "titulo", "gancho", "post", "hashtags"],
             "properties": {
-                "inicio": {"type": "string", "description": "hh:mm:ss da linha que arma a cena."},
-                "fim": {"type": "string", "description": "hh:mm:ss da linha do ponto alto."},
-                "nota": {"type": "integer", "description": "0 a 100, pela tabela. Seja duro."},
+                "inicio": {"type": "string", "description": "hh:mm:ss exato da linha que arma a cena."},
+                "fim": {"type": "string", "description": "hh:mm:ss exato da linha do ponto alto."},
                 "tipo": {"type": "string", "description": "primeira reação, descoberta, surto, falha engraçada, "
                                                           "opinião forte, história curta ou com o chat."},
-                "motivo": {"type": "string", "description": "Uma frase: por que funciona."},
+                "motivo": {"type": "string", "description": "Uma frase: por que funciona (ou por que é fraco)."},
+                **{k: {"type": "boolean", "description": d} for k, d in PERGUNTAS.items()},
+                **{k: {"type": "integer", "description": f"0 a {mx}. {d}"} for k, (mx, d) in PONTOS.items()},
                 **_CAMPOS_TEXTO,
             },
         }}},
@@ -139,21 +158,41 @@ def _frases(t: Transcricao) -> list[tuple[float, float]]:
     return sorted(frases)
 
 
-def ajustar_bordas(m: Momento, t: Transcricao) -> Momento:
-    """Início no começo da frase que contém m.ini, fim no fim da frase que contém m.fim; 15–60 s."""
+def _rotulado(t: Transcricao, tempo: float):
+    """Segmento cuja linha nas janelas mostra este tempo ([hh:mm:ss] = início arredondado para baixo)."""
+    rotulo = _relogio(tempo)
+    return next((s for s in t.segmentos if _relogio(s.ini) == rotulo), None)
+
+
+def _resolver_rotulos(m: Momento, t: Transcricao) -> Momento:
+    """ini/fim nas bordas: a linha que a IA citou, senão a frase que contém o tempo."""
     frases = _frases(t)
     if not frases:
         return m
     ini, fim = m.ini, m.fim
-    dentro = [f for f in frases if f[0] <= ini <= f[1]]
-    depois = [f for f in frases if f[0] >= ini]
-    ini = dentro[0][0] if dentro else (depois[0][0] if depois else ini)
+    seg = _rotulado(t, ini)
+    if seg is not None:
+        ini = seg.ini
+    else:
+        dentro = [f for f in frases if f[0] <= ini <= f[1]]
+        depois = [f for f in frases if f[0] >= ini]
+        ini = dentro[0][0] if dentro else (depois[0][0] if depois else ini)
 
-    dentro = [f for f in frases if f[0] <= fim <= f[1]]
-    antes = [f for f in frases if ini < f[1] <= fim]
-    fim = dentro[-1][1] if dentro else (antes[-1][1] if antes else fim)
+    seg = _rotulado(t, fim)
+    if seg is not None and seg.fim > ini:
+        fim = seg.fim
+    else:
+        dentro = [f for f in frases if f[0] <= fim <= f[1]]
+        antes = [f for f in frases if ini < f[1] <= fim]
+        fim = dentro[-1][1] if dentro else (antes[-1][1] if antes else fim)
+    return dataclasses.replace(m, ini=ini, fim=fim)
 
-    if not DUR_MIN <= fim - ini <= DUR_MAX:
+
+def _limitar_duracao(m: Momento, t: Transcricao) -> Momento:
+    """Reforça 15–60 s movendo o fim para uma borda de frase."""
+    frases = _frases(t)
+    ini, fim = m.ini, m.fim
+    if frases and not DUR_MIN <= fim - ini <= DUR_MAX:
         bons = [f[1] for f in frases if ini + DUR_MIN <= f[1] <= ini + DUR_MAX]
         if bons:
             fim = max(bons) if fim - ini > DUR_MAX else min(bons)
@@ -163,6 +202,15 @@ def ajustar_bordas(m: Momento, t: Transcricao) -> Momento:
             fim = min(ini + DUR_MIN, frases[-1][1])
             ini = max(0.0, min(ini, fim - DUR_MIN))
     return dataclasses.replace(m, ini=ini, fim=fim)
+
+
+def ajustar_bordas(m: Momento, t: Transcricao) -> Momento:
+    """Início no começo da linha/frase de m.ini, fim no fim da linha/frase de m.fim; 15–60 s.
+
+    m.ini/m.fim são os rótulos [hh:mm:ss] das janelas (o início do segmento arredondado
+    para baixo): o segmento com esse rótulo vence; sem rótulo exato, vale a frase que contém o tempo.
+    """
+    return _limitar_duracao(_resolver_rotulos(m, t), t)
 
 
 def _sobrepoe(a: Momento, b: Momento) -> bool:
@@ -280,11 +328,28 @@ def _pedir_ferramenta(cliente, cfg: Config, sistema: list[dict], texto: str, fer
     return None
 
 
-def _candidato(d: dict) -> Momento | None:
+_LINHA_MARCADA = re.compile(r"^\[(\d+:\d\d:\d\d)\] ((?:ALTO\+\d+dB |CHAT x[\d.]+ )+)\| ", re.M)
+
+
+def _tem_marca(janela: str, ini: float, fim: float) -> bool:
+    """Alguma linha da janela entre os rótulos ini e fim tem marca ALTO ou CHAT?"""
+    return any(ini <= _segundos(r[0]) <= fim for r in _LINHA_MARCADA.findall(janela))
+
+
+def _candidato(d: dict, janela: str) -> Momento | None:
+    """Candidato da IA → Momento; None se faltar campo ou alguma das quatro perguntas for não.
+
+    A nota é a soma dos pontos por critério (limitados ao máximo de cada um), calculada aqui;
+    os pontos de marca só contam se as linhas do corte tiverem ALTO ou CHAT na janela.
+    """
     try:
+        if not all(d[k] is True for k in PERGUNTAS):
+            return None
         ini, fim = _segundos(d["inicio"]), _segundos(d["fim"])
-        nota = max(0.0, min(100.0, float(d["nota"])))
-        m = Momento(n=0, ini=ini, fim=fim, nota=nota, motivo=str(d.get("motivo", "")),
+        pontos = {k: max(0.0, min(float(mx), float(d[k]))) for k, (mx, _) in PONTOS.items()}
+        if not _tem_marca(janela, ini, fim):
+            pontos["marca"] = 0.0
+        m = Momento(n=0, ini=ini, fim=fim, nota=sum(pontos.values()), motivo=str(d.get("motivo", "")),
                     titulo=str(d["titulo"]), gancho=str(d["gancho"]), post=str(d["post"]),
                     hashtags=list(d.get("hashtags") or []))
     except (KeyError, TypeError, ValueError):
@@ -300,11 +365,11 @@ def _trecho(t: Transcricao, m: Momento) -> str:
 def _corrigir(m: Momento, problemas: list[str], t: Transcricao, cliente, cfg: Config,
               sistema: list[dict]) -> Momento:
     pedido = (
-        "Os textos deste corte passaram dos limites:\n- " + "\n- ".join(problemas)
-        + f"\n\nFala do corte:\n{_trecho(t, m)}\n\nTextos atuais:\n"
+        "Os textos deste corte precisam ser refeitos:\n- " + "\n- ".join(problemas)
+        + f"\n\nFala do corte (só isto entra no vídeo):\n{_trecho(t, m)}\n\nTextos atuais:\n"
         f"gancho: {m.gancho}\ntítulo: {m.titulo}\npost: {m.post}\nhashtags: {', '.join(m.hashtags)}\n\n"
-        "Reescreva dentro dos limites, mantendo as mesmas regras, e responda chamando a "
-        "ferramenta `corrigir_textos`."
+        "Reescreva dentro dos limites, mantendo as mesmas regras e só com o que é dito nesta fala, "
+        "e responda chamando a ferramenta `corrigir_textos`."
     )
     d = _pedir_ferramenta(cliente, cfg, sistema, pedido, "corrigir_textos")
     if not d:
@@ -325,25 +390,41 @@ def escolher(janelas: list[str], t: Transcricao, info: dict, cfg: Config, lingua
     sistema = [{"type": "text", "text": montar_prompt(info, t.lingua, lingua_saida),
                 "cache_control": {"type": "ephemeral"}}]
 
-    candidatos: list[Momento] = []
+    candidatos: list[tuple[Momento, bool]] = []  # (momento, encurtado pelas regras de duração)
+    falhas = 0
     for janela in janelas:
         pedido = (janela + "\n\nEscolha de zero a três momentos deste trecho e responda "
                   "chamando a ferramenta `registrar_momentos`.")
         d = _pedir_ferramenta(cliente, cfg, sistema, pedido, "registrar_momentos")
-        for bruto in (d or {}).get("momentos") or []:
-            m = _candidato(bruto) if isinstance(bruto, dict) else None
-            if m is not None and m.nota >= NOTA_MINIMA:
-                candidatos.append(ajustar_bordas(m, t))
+        if d is None or not isinstance(d.get("momentos"), list):
+            falhas += 1
+            continue
+        for bruto in d["momentos"]:
+            m = _candidato(bruto, janela) if isinstance(bruto, dict) else None
+            if m is None or m.nota < NOTA_MINIMA:
+                continue
+            rotulado = _resolver_rotulos(m, t)
+            final = _limitar_duracao(rotulado, t)
+            mudou = final.ini != rotulado.ini or final.fim < rotulado.fim - 3
+            candidatos.append((final, mudou))
+    if janelas and falhas == len(janelas):
+        raise ErroEscolha("A IA não respondeu no formato esperado em nenhuma parte do vídeo. "
+                          "Tente de novo em alguns minutos.")
+    if falhas:
+        log.warning("%d de %d janelas sem resposta válida da IA", falhas, len(janelas))
 
-    escolhidos: list[Momento] = []
-    for m in sorted(candidatos, key=lambda m: m.nota, reverse=True):
-        if not any(_sobrepoe(m, o) for o in escolhidos):
-            escolhidos.append(m)
+    escolhidos: list[tuple[Momento, bool]] = []
+    for m, mudou in sorted(candidatos, key=lambda c: c[0].nota, reverse=True):
+        if not any(_sobrepoe(m, o) for o, _ in escolhidos):
+            escolhidos.append((m, mudou))
 
     canal = str(info.get("uploader") or info.get("channel") or "")
     finais = []
-    for i, m in enumerate(escolhidos, start=1):
+    for i, (m, mudou) in enumerate(escolhidos, start=1):
         problemas = validar_textos(m)
+        if mudou:
+            problemas.insert(0, "o corte ficou mais curto que o trecho escolhido: gancho, título e "
+                                "post precisam falar só do que está na fala abaixo")
         if problemas:
             m = _corrigir(m, problemas, t, cliente, cfg, sistema)
             if validar_textos(m):

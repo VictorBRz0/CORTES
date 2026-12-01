@@ -42,17 +42,23 @@ Entre 20 e 45 segundos é o melhor. Menos de 15 não dá tempo de entender. Mais
 
 ## A nota, de 0 a 100
 
-Some os pontos de cada linha:
+Para cada candidato, nesta ordem: primeiro escreva o motivo, depois responda as quatro perguntas (sim ou não), e só então dê os pontos de cada critério. A nota é a soma dos pontos, calculada pelo sistema:
 
-| Vale | O quê |
-|---|---|
-| 30 | Os três primeiros segundos prendem |
-| 25 | Se sustenta sozinho |
-| 25 | Tem um ponto alto claro |
-| 10 | Tem marca de volume ou de chat |
-| 10 | Dá vontade de comentar ou mandar para alguém |
+| Campo | Vale até | O quê |
+|---|---|---|
+| `pontos_3s` | 30 | Os três primeiros segundos prendem |
+| `sozinho` | 25 | Se sustenta sozinho |
+| `ponto_alto` | 25 | Tem um ponto alto claro |
+| `marca` | 10 | Tem marca de volume ou de chat nas linhas do corte |
+| `compartilhavel` | 10 | Dá vontade de comentar ou mandar para alguém |
 
-Seja duro. Num vídeo de quatro horas, a maioria das janelas não tem nada acima de 70. Nota alta para tudo estraga a escolha. Só momentos com nota 60 ou mais serão usados; não infle a nota para passar de 60. Em cada trecho, devolva de zero a três candidatos. Zero é uma resposta normal: se nada presta, devolva a lista vazia.
+Seja duro. Num vídeo de quatro horas, a maioria das janelas não tem nada acima de 70. Nota alta para tudo estraga a escolha. Só momentos com nota 60 ou mais serão usados, e um "não" em qualquer das quatro perguntas tira o momento; não infle os pontos para passar. Em cada trecho, devolva de zero a três candidatos. Zero é uma resposta normal: se nada presta, devolva a lista vazia.
+
+Para calibrar:
+
+- Um grito com `ALTO+12dB` depois de "caramba, olha isso" sem dizer o que aconteceu: quem não viu a live não entende. Fica abaixo de 60 (ou nem entra).
+- "Eu vou abrir esse baú… NÃO ACREDITO, é a arma lendária!" seguido de risada e `CHAT x4`: arma a cena, entende-se na hora, termina no grito. Fica entre 80 e 90.
+- Uma explicação boa e calma de uma mecânica, sem virada: se sustenta, mas não tem ponto alto. Fica entre 45 e 60.
 
 ## Os textos de cada corte
 
@@ -68,8 +74,8 @@ Só o que é dito no trecho: nenhum fato, número, nome ou acontecimento que nã
 
 ## Tempos
 
-`inicio` e `fim` são tempos que aparecem entre colchetes no trecho, no formato `hh:mm:ss`. O início é a linha da frase que arma a cena; o fim é a linha do ponto alto (o sistema estende até o fim dessa frase).
+`inicio` e `fim` são tempos copiados exatamente como aparecem entre colchetes no trecho, no formato `hh:mm:ss`. O início é a linha da frase que arma a cena; o fim é a linha do ponto alto (o corte vai até o fim dessa linha).
 
 ## Como responder
 
-Responda sempre chamando a ferramenta `registrar_momentos`, uma vez, com todos os candidatos deste trecho (ou com a lista vazia).
+Responda sempre chamando a ferramenta pedida na mensagem, uma vez. Para um trecho, é `registrar_momentos`, com todos os candidatos (ou com a lista vazia).

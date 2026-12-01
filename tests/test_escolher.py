@@ -30,10 +30,19 @@ INFO = {"uploader": "Gaules", "channel": "Gaules", "title": "LIVE GTA 6"}
 
 def _cand(ini, fim, nota, gancho="ELE NÃO ACREDITOU NO MAPA", titulo="Gaules vê o mapa novo",
           post="A cara dele quando o mapa abriu. Você também ficou assim?",
-          hashtags=("gta6", "gaules", "cortes", "live")):
-    return {"inicio": ini, "fim": fim, "nota": nota, "tipo": "primeira reação",
-            "motivo": "espanto de verdade", "titulo": titulo, "gancho": gancho,
-            "post": post, "hashtags": list(hashtags)}
+          hashtags=("gta6", "gaules", "cortes", "live"), **extra):
+    """Candidato no esquema da ferramenta; `nota` é repartida nos critérios (marca por último)."""
+    pontos, resto = {}, nota
+    for campo, mx in (("pontos_3s", 30), ("sozinho", 25), ("ponto_alto", 25),
+                      ("compartilhavel", 10), ("marca", 10)):
+        pontos[campo] = min(mx, resto)
+        resto -= pontos[campo]
+    d = {"inicio": ini, "fim": fim, "tipo": "primeira reação", "motivo": "espanto de verdade",
+         "entende_em_3s": True, "comeca_na_frase_que_arma": True,
+         "termina_no_ponto_alto": True, "uma_ideia_so": True, **pontos,
+         "titulo": titulo, "gancho": gancho, "post": post, "hashtags": list(hashtags)}
+    d.update(extra)
+    return d
 
 
 def _resp(nome, entrada):
@@ -81,15 +90,35 @@ def test_sobreposicao():
 
 def test_bordas():
     (mant, _), _ = _rodar([_janela(_cand("00:01:42", "00:02:10", 80))])
-    assert mant[0].ini == 100.2
-    assert mant[0].fim == 129.8  # 130 cai no silêncio: fim da frase anterior
+    assert mant[0].ini == 100.2  # 102 está no meio da frase que começa em 100,2
+    assert mant[0].fim == 134.8  # [00:02:10] é a linha que começa em 130,2: entra inteira
+
+
+def test_bordas_rotulo_com_segmentos_colados():
+    segs = [Segmento("Então ele foi.", 95.0, 100.4), Segmento("Olha isso!", 100.6, 104.9),
+            Segmento("Abriu o baú.", 105.0, 110.0), Segmento("E veio a lendária.", 110.1, 118.0),
+            Segmento("NÃO ACREDITO!", 118.1, 125.0), Segmento("Bom, voltando.", 125.1, 130.0)]
+    t = Transcricao(lingua="pt", segmentos=segs)
+    m = Momento(n=0, ini=100.0, fim=118.0, nota=80, motivo="", titulo="", gancho="", post="",
+                hashtags=[])  # rótulos [00:01:40] e [00:01:58] das janelas
+    a = e.ajustar_bordas(m, t)
+    assert a.ini == 100.6  # não começa no "Então" de 95,0
+    assert a.fim == 125.0  # a linha do ponto alto entra inteira
 
 
 def test_duracao_limite():
-    (mant, _), _ = _rodar([_janela(_cand(100.2, 190, 80))])
+    (mant, _), falso = _rodar([
+        _janela(_cand(100.2, 190, 80)),
+        _resp("corrigir_textos", {"gancho": "ELE VIU O MAPA", "titulo": "Gaules vê o mapa",
+                                  "post": "Olha isso.", "hashtags": ["a", "b", "c", "d"]}),
+    ])
     m = mant[0]
     assert m.fim - m.ini <= 60
     assert m.fim == 159.8  # borda de frase
+    # encurtado em 30 s: os textos são refeitos com a fala que ficou no corte
+    pedido = falso.chamadas[1]["messages"][0]["content"]
+    assert "[00:02:35] frase 31." in pedido and "frase 32." not in pedido
+    assert m.gancho == "ELE VIU O MAPA"
 
 
 def test_curto_demais_estica():
@@ -192,3 +221,51 @@ def test_erro_de_rede_vira_erro_escolha():
 def test_prompt_vai_no_pacote():
     texto = e._modelo_prompt()
     assert "Seja duro" in texto and "quatro perguntas" in texto
+
+
+def test_nota_e_a_soma_calculada_aqui():
+    c = _cand("00:01:40", "00:02:10", 0, pontos_3s=25, sozinho=20, ponto_alto=20,
+              compartilhavel=8, marca=0)
+    c["nota"] = 99  # uma nota que a IA mandasse seria ignorada
+    (mant, _), _ = _rodar([_janela(c)])
+    assert mant[0].nota == 73
+
+
+def test_pontos_acima_do_maximo_sao_limitados():
+    c = _cand("00:01:40", "00:02:10", 0, pontos_3s=90, sozinho=0, ponto_alto=0,
+              compartilhavel=0, marca=0)
+    r, _ = _rodar([_janela(c)])
+    assert r == ([], [])  # 90 vira 30: abaixo de 60
+
+
+def test_resposta_nao_em_uma_pergunta_descarta():
+    c = _cand("00:01:40", "00:02:10", 90, entende_em_3s=False)
+    r, _ = _rodar([_janela(c)])
+    assert r == ([], [])
+
+
+def test_marca_zerada_sem_alto_nem_chat():
+    janela = ("# Janela 1\n\n[00:01:40] frase 20.\n[00:03:20] ALTO+9dB | frase 40.\n")
+    sem = _cand("00:01:40", "00:02:10", 55, marca=10)  # 55 + 10 de marca, mas sem marca → 55
+    com = _cand("00:03:15", "00:03:45", 55, marca=10)  # [00:03:20] ALTO está no corte → 65
+    (mant, quase), _ = _rodar([_janela(sem, com)], janelas=[janela])
+    assert [m.nota for m in mant + quase] == [65]
+    assert mant[0].ini == 195.2
+
+
+def test_todas_as_janelas_falham_vira_erro():
+    recusa = SimpleNamespace(stop_reason="refusal", content=[])
+    sem_ferramenta = SimpleNamespace(stop_reason="end_turn",
+                                     content=[SimpleNamespace(type="text", text="oi")])
+    with pytest.raises(e.ErroEscolha) as info:
+        _rodar([recusa, sem_ferramenta, sem_ferramenta], janelas=["# Janela 1\n", "# Janela 2\n"])
+    assert "formato esperado" in str(info.value)
+
+
+def test_uma_janela_falha_as_outras_valem(caplog):
+    recusa = SimpleNamespace(stop_reason="refusal", content=[])
+    with caplog.at_level("WARNING"):
+        (mant, _), _ = _rodar([recusa, _janela(_cand("00:01:40", "00:02:10", 80))],
+                              janelas=["# Janela 1\n", "# Janela 2\n"])
+    assert [m.nota for m in mant] == [80]
+    assert "1 de 2 janelas" in caplog.text
