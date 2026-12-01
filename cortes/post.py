@@ -12,6 +12,9 @@ def link_com_tempo(info: dict, ini: float) -> str:
     if info.get("site") == "Youtube" and info.get("id"):
         return "https://youtu.be/%s?t=%d" % (info["id"], segundos)
     link = info.get("link") or info.get("webpage_url") or ""
+    if str(info.get("site") or "").startswith("Twitch") or "twitch.tv/" in link:
+        h, r = divmod(segundos, 3600)
+        return link + ("&t=" if "?" in link else "?t=") + "%dh%02dm%02ds" % (h, r // 60, r % 60)
     return link + ("&t=" if "?" in link else "?t=") + str(segundos)
 
 

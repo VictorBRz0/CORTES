@@ -29,7 +29,8 @@ def test_link_com_tempo():
     yt = {"id": "abc123", "site": "Youtube", "link": "https://www.youtube.com/watch?v=abc123"}
     assert link_com_tempo(yt, 754.9) == "https://youtu.be/abc123?t=754"
     tw = {"id": "v99", "site": "TwitchVod", "link": "https://www.twitch.tv/videos/99"}
-    assert link_com_tempo(tw, 61.2) == "https://www.twitch.tv/videos/99?t=61"
+    assert link_com_tempo(tw, 61.2) == "https://www.twitch.tv/videos/99?t=0h01m01s"
+    assert link_com_tempo(tw, 3723.9) == "https://www.twitch.tv/videos/99?t=1h02m03s"
     outro = {"id": "x", "site": "Generic", "link": "https://exemplo.com/v?id=3"}
     assert link_com_tempo(outro, 5) == "https://exemplo.com/v?id=3&t=5"
 
