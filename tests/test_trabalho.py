@@ -1,0 +1,249 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from cortes import trabalho as tb
+from cortes.baixar import ErroDownload
+from cortes.config import Config
+from cortes.legendas import Bloco
+from cortes.tipos import Momento, Palavra, Segmento, Transcricao
+
+INFO = {"id": "abc123", "titulo": "Live", "canal": "Fulano", "duracao": 3600,
+        "link": "https://www.youtube.com/watch?v=abc123", "site": "Youtube", "lingua": "pt"}
+
+
+def _momento(n, ini, titulo):
+    return Momento(n=n, ini=ini, fim=ini + 30, nota=80, motivo="motivo", titulo=titulo,
+                   gancho="ELE NÃO ACREDITOU", post="O streamer travou.",
+                   hashtags=["gta6", "cortes", "live", "games"])
+
+
+@pytest.fixture
+def cfg(tmp_path):
+    return Config(groq_key="g", openai_key=None, anthropic_key="a", pasta_saida=tmp_path / "saida")
+
+
+@pytest.fixture
+def etapas(monkeypatch):
+    """Troca todas as etapas do pipeline por versões falsas e registra as chamadas."""
+    chamadas = {"montar": [], "trecho": [], "blocos": 0, "recursos": 0}
+    escolha = {"r": ([_momento(1, 100.0, "X"), _momento(2, 300.0, "Ótimo / demais!")],
+                     [_momento(3, 500.0, "Quase")])}
+
+    def baixar_audio(info, pasta, cookies=None):
+        a = Path(pasta) / "audio.m4a"
+        a.write_bytes(b"x")
+        return a
+
+    def transcrever(audio, pasta, cfg, lingua=None, progresso=lambda p: None, *, cliente=None):
+        progresso(0.5)
+        progresso(1.0)
+        t = Transcricao("pt", [Segmento("oi", 0.0, 1000.0, [Palavra("oi", 100.0, 101.0)])])
+        (Path(pasta) / "transcricao.json").write_text(t.to_json(), encoding="utf-8")
+        return t
+
+    def baixar_trecho(info, pasta, n, ini, fim, cookies=None):
+        d = Path(pasta) / "trechos"
+        arq = d / ("%02d.mp4" % n)
+        if arq.exists():  # como o de verdade: reaproveita o arquivo
+            return arq
+        chamadas["trecho"].append((n, ini, fim))
+        d.mkdir(parents=True, exist_ok=True)
+        arq.write_bytes(b"video")
+        return arq
+
+    def blocos_do_corte(m, t, lingua_saida, cfg, palavras_por_bloco=3, cliente=None):
+        chamadas["blocos"] += 1
+        return [Bloco("oi", 0.0, 1.0, [Palavra("oi", 0.0, 1.0)])]
+
+    def montar(trecho, t0, dur, planos, blocos, momento, estilo, saida, folha):
+        chamadas["montar"].append((momento, t0, dur, Path(saida)))
+        Path(saida).write_bytes(b"mp4")
+        Path(folha).write_bytes(b"jpg")
+
+    def recursos():
+        chamadas["recursos"] += 1
+        return Path("/tmp")
+
+    monkeypatch.setattr(tb, "baixar_info", lambda link, pasta, cookies=None: dict(INFO))
+    monkeypatch.setattr(tb, "baixar_audio", baixar_audio)
+    monkeypatch.setattr(tb, "baixar_chat", lambda info, pasta, cookies=None: [])
+    monkeypatch.setattr(tb, "transcrever", transcrever)
+    monkeypatch.setattr(tb, "picos_de_volume", lambda audio: [])
+    monkeypatch.setattr(tb, "picos_de_chat", lambda tempos: [])
+    monkeypatch.setattr(tb, "montar_janelas", lambda t, picos, minutos=12: ["janela"])
+    monkeypatch.setattr(tb, "escolher", lambda *a, **k: escolha["r"])
+    monkeypatch.setattr(tb, "garantir_recursos", recursos)
+    monkeypatch.setattr(tb, "baixar_trecho", baixar_trecho)
+    monkeypatch.setattr(tb, "achar_t0", lambda trecho, audio, ini, margem=2.0: 2.0)
+    monkeypatch.setattr(tb, "planos", lambda trecho, t0, dur, layout, camera: [])
+    monkeypatch.setattr(tb, "blocos_do_corte", blocos_do_corte)
+    monkeypatch.setattr(tb, "montar", montar)
+    chamadas["escolha"] = escolha
+    return chamadas
+
+
+def _rodar(cfg, **kw):
+    tr = tb.Trabalho(id="t1", link="https://www.youtube.com/watch?v=abc123", **kw)
+    vistos = []
+    tb.rodar(tr, cfg, lambda t: vistos.append((t.estado, t.progresso, t.mensagem)))
+    return tr, vistos
+
+
+def _estados(vistos):
+    saida = []
+    for e, _, _ in vistos:
+        if not saida or saida[-1] != e:
+            saida.append(e)
+    return saida
+
+
+def test_fluxo_ok(cfg, etapas):
+    tr, vistos = _rodar(cfg)
+    assert _estados(vistos) == ["baixando", "transcrevendo", "escolhendo", "cortando", "pronto"]
+    progressos = [p for _, p, _ in vistos]
+    assert progressos == sorted(progressos) and progressos[-1] == 1.0
+    assert tr.pasta == cfg.pasta_saida / "abc123"
+    cortes = tr.pasta / "cortes"
+    for nome in ("01-x.mp4", "01-x.txt", "01-x-conferir.jpg", "02-otimo-demais.mp4", "02-otimo-demais.txt"):
+        assert (cortes / nome).exists(), nome
+    assert "#gta6" in (cortes / "01-x.txt").read_text(encoding="utf-8")
+    assert "https://youtu.be/abc123?t=100" in (cortes / "01-x.txt").read_text(encoding="utf-8")
+    momentos = json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8"))
+    assert [m["n"] for m in momentos] == [1, 2]
+    assert momentos[0]["arquivo"] == "cortes/01-x.mp4" and momentos[0]["erro"] is None
+    quase = json.loads((tr.pasta / "quase.json").read_text(encoding="utf-8"))
+    assert [m["titulo"] for m in quase] == ["Quase"]
+    salvo = json.loads((tr.pasta / "trabalho.json").read_text(encoding="utf-8"))
+    assert salvo["estado"] == "pronto" and salvo["id"] == "t1"
+    assert tb.Trabalho.carregar(tr.pasta) == tr
+    assert etapas["recursos"] == 1
+    _, t0, dur, _ = etapas["montar"][0]
+    assert t0 == 2.0 and dur == 30.0
+    assert not (cfg.pasta_saida / tb.PASTA_NOVOS / "t1").exists()
+
+
+def test_erro_amigavel(cfg, etapas, monkeypatch):
+    def falha(link, pasta, cookies=None):
+        raise ErroDownload("é uma playlist")
+    monkeypatch.setattr(tb, "baixar_info", falha)
+    tr, vistos = _rodar(cfg)
+    assert tr.estado == "erro"
+    assert tr.mensagem == "é uma playlist"
+    assert vistos[-1][0] == "erro"
+
+
+def test_erro_inesperado_sem_detalhes(cfg, etapas, monkeypatch, caplog):
+    def falha(*a, **k):
+        raise ValueError("detalhe interno")
+    monkeypatch.setattr(tb, "transcrever", falha)
+    tr, _ = _rodar(cfg)
+    assert tr.estado == "erro"
+    assert tr.mensagem == "Erro inesperado: ValueError"
+    assert "Traceback" in caplog.text or caplog.records[-1].exc_info
+
+
+def test_zero_momentos(cfg, etapas):
+    etapas["escolha"]["r"] = ([], [])
+    tr, vistos = _rodar(cfg)
+    assert tr.estado == "pronto"
+    assert "nenhum momento passou de 60" in tr.mensagem
+    assert etapas["montar"] == []
+    assert json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8")) == []
+
+
+def test_gancho_desligado(cfg, etapas):
+    _rodar(cfg, gancho=False)
+    assert all(m.gancho == "" for m, *_ in etapas["montar"])
+
+
+def test_cache_nao_renderiza_de_novo(cfg, etapas):
+    _rodar(cfg)
+    assert len(etapas["montar"]) == 2
+    tr, _ = _rodar(cfg)
+    assert tr.estado == "pronto"
+    assert len(etapas["montar"]) == 2
+
+
+def test_falha_parcial(cfg, etapas, monkeypatch):
+    original = tb.montar
+
+    def montar(trecho, t0, dur, planos, blocos, momento, estilo, saida, folha):
+        if momento.n == 1:
+            Path(saida).write_bytes(b"meio")
+            raise RuntimeError("O trecho baixado não tem áudio.")
+        original(trecho, t0, dur, planos, blocos, momento, estilo, saida, folha)
+    monkeypatch.setattr(tb, "montar", montar)
+    tr, _ = _rodar(cfg)
+    assert tr.estado == "pronto"
+    assert "1 de 2" in tr.mensagem
+    momentos = json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8"))
+    assert momentos[0]["erro"] == "O trecho baixado não tem áudio."
+    assert momentos[0]["arquivo"] is None
+    assert not list((tr.pasta / "cortes").glob("01-*.mp4"))
+    assert (tr.pasta / "cortes" / "02-otimo-demais.mp4").exists()
+
+
+def test_todos_falham(cfg, etapas, monkeypatch):
+    def montar(*a, **k):
+        raise RuntimeError("O ffmpeg não conseguiu montar o corte: x")
+    monkeypatch.setattr(tb, "montar", montar)
+    tr, _ = _rodar(cfg)
+    assert tr.estado == "erro"
+    assert tr.mensagem == "O ffmpeg não conseguiu montar o corte: x"
+
+
+def test_regerar_versao(cfg, etapas):
+    tr, _ = _rodar(cfg)
+    cortes = tr.pasta / "cortes"
+    assert (cortes / "01-x.mp4").exists()
+    v2 = tb.regerar(tr, 1, {"titulo": "X", "gancho": "OUTRO GANCHO"}, cfg)
+    assert v2 == cortes / "01-x-v2.mp4" and v2.exists()
+    assert (cortes / "01-x-v2.txt").exists() and (cortes / "01-x-v2-conferir.jpg").exists()
+    v3 = tb.regerar(tr, 1, {"post": "Novo post."}, cfg)
+    assert v3 == cortes / "01-x-v3.mp4" and v3.exists()
+    assert (cortes / "01-x.mp4").read_bytes() == b"mp4"
+    momentos = json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8"))
+    assert momentos[0]["gancho"] == "OUTRO GANCHO" and momentos[0]["post"] == "Novo post."
+    assert momentos[0]["arquivo"] == "cortes/01-x-v3.mp4"
+    assert "Novo post." in (cortes / "01-x-v3.txt").read_text(encoding="utf-8")
+    assert etapas["blocos"] == 2  # só no rodar: texto mudou, tempo não
+
+
+def test_regerar_tempo_fora_do_trecho(cfg, etapas):
+    tr, _ = _rodar(cfg)
+    assert len(etapas["trecho"]) == 2
+    tb.regerar(tr, 1, {"ini_delta": -1.0}, cfg)  # ainda dentro da folga de 2 s
+    assert len(etapas["trecho"]) == 2
+    assert etapas["blocos"] == 3
+    nova = tb.regerar(tr, 1, {"ini_delta": -4.0, "fim_delta": 2.0, "layout": "camera",
+                              "camera": [10, 20, 300, 200]}, cfg)
+    assert etapas["trecho"][-1] == (1, 95.0, 132.0)
+    m, _, dur, saida = etapas["montar"][-1]
+    assert saida == nova.with_name("01-x-v3.parcial.mp4") and nova.exists() and dur == 37.0
+    assert m.layout == "camera" and m.camera == (10, 20, 300, 200)
+    momentos = json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8"))
+    assert momentos[0]["ini"] == 95.0 and momentos[0]["fim"] == 132.0
+
+
+def test_regerar_recusa_duracao_e_chave(cfg, etapas):
+    tr, _ = _rodar(cfg)
+    with pytest.raises(ValueError, match="entre 15 e 60 segundos"):
+        tb.regerar(tr, 1, {"fim_delta": 40.0}, cfg)
+    with pytest.raises(ValueError, match="não existe"):
+        tb.regerar(tr, 9, {}, cfg)
+    with pytest.raises(ValueError, match="cor"):
+        tb.regerar(tr, 1, {"cor": "azul"}, cfg)
+
+
+def test_rodar_de_novo_depois_de_regerar(cfg, etapas):
+    tr, _ = _rodar(cfg)
+    tb.regerar(tr, 1, {"titulo": "Novo título"}, cfg)
+    feitos = len(etapas["montar"])
+    tr2, _ = _rodar(cfg)
+    assert tr2.estado == "pronto"
+    assert len(etapas["montar"]) == feitos
+    momentos = json.loads((tr2.pasta / "momentos.json").read_text(encoding="utf-8"))
+    assert momentos[0]["titulo"] == "Novo título"
+    assert momentos[0]["arquivo"] == "cortes/01-novo-titulo-v2.mp4"

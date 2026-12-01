@@ -1,0 +1,384 @@
+"""Um trabalho: do link aos cortes prontos, com estado, progresso, cache e versões.
+
+Pasta do trabalho: `cfg.pasta_saida / <id do vídeo>`. O id do vídeo só é conhecido depois de `baixar_info`,
+então o trabalho começa numa pasta provisória (`pasta_saida/_novos/<id do trabalho>`), que é apagada assim que a
+pasta definitiva é conhecida; daí em diante `tr.pasta` aponta para a pasta do vídeo e `trabalho.json` fica lá.
+Um segundo trabalho do mesmo vídeo cai na mesma pasta e reaproveita o que já foi feito (áudio, transcrição,
+escolha com os mesmos parâmetros, cortes já renderizados).
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import logging
+import os
+import re
+import shutil
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+from typing import Callable, Literal
+
+from cortes.baixar import ErroDownload, baixar_audio, baixar_chat, baixar_info, baixar_trecho
+from cortes.baixar import MARGEM
+from cortes.config import Config, ErroConfig
+from cortes.escolher import ErroEscolha, escolher
+from cortes.janelas import montar_janelas
+from cortes.legendas import Bloco, ErroTraducao, blocos_do_corte
+from cortes.post import link_com_tempo, texto_do_post
+from cortes.render.layout import planos
+from cortes.render.montar import achar_t0, montar
+from cortes.render.recursos import garantir_recursos
+from cortes.render.textos import carregar_estilo
+from cortes.sinais import picos_de_chat, picos_de_volume
+from cortes.tipos import Momento, Palavra, Transcricao, nome_de_arquivo
+from cortes.transcrever import ErroTranscricao, transcrever
+
+log = logging.getLogger(__name__)
+
+Estado = Literal["fila", "baixando", "transcrevendo", "escolhendo", "cortando", "pronto", "erro"]
+PASTA_NOVOS = "_novos"
+# Fatias do progresso total (somam 1).
+PESOS = {"baixando": 0.1, "transcrevendo": 0.4, "escolhendo": 0.2, "cortando": 0.3}
+ERROS_CONHECIDOS = (ErroDownload, ErroConfig, ErroTranscricao, ErroEscolha, ErroTraducao, RuntimeError)
+MUDANCAS = {"gancho", "titulo", "post", "ini_delta", "fim_delta", "layout", "camera"}
+LAYOUTS = ("auto", "camera", "cheia", "centro")
+DUR_MIN, DUR_MAX = 15.0, 60.0
+
+
+@dataclass
+class Trabalho:
+    id: str
+    link: str
+    quantos: int = 3
+    lingua_saida: str = "pt"
+    gancho: bool = True
+    estado: Estado = "fila"
+    progresso: float = 0.0
+    mensagem: str = ""
+    pasta: Path | None = None
+    cookies: str | None = None  # navegador de onde o yt-dlp lê o login (chrome, safari...)
+
+    def salvar(self) -> None:
+        if self.pasta is None:
+            return
+        d = asdict(self)
+        d["pasta"] = str(self.pasta)
+        _escrever_json(self.pasta / "trabalho.json", d)
+
+    @classmethod
+    def carregar(cls, pasta: Path) -> Trabalho:
+        d = json.loads((Path(pasta) / "trabalho.json").read_text(encoding="utf-8"))
+        d = {k: v for k, v in d.items() if k in {f.name for f in fields(cls)}}
+        d["pasta"] = Path(d["pasta"]) if d.get("pasta") else None
+        return cls(**d)
+
+
+# ---------------------------------------------------------------- arquivos
+
+def _escrever_json(caminho: Path, dado) -> None:
+    """Grava de forma atômica (um arquivo pela metade nunca fica no lugar do bom)."""
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    tmp = caminho.with_name(caminho.name + ".tmp")
+    tmp.write_text(json.dumps(dado, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, caminho)
+
+
+def _ler_json(caminho: Path):
+    return json.loads(caminho.read_text(encoding="utf-8"))
+
+
+def _momento_de(d: dict) -> Momento:
+    campos = {f.name for f in fields(Momento)}
+    d = {k: v for k, v in d.items() if k in campos}
+    if d.get("camera") is not None:
+        d["camera"] = tuple(d["camera"])
+    return Momento(**d)
+
+
+def _salvar_blocos(caminho: Path, blocos: list[Bloco]) -> None:
+    _escrever_json(caminho, [asdict(b) for b in blocos])
+
+
+def _ler_blocos(caminho: Path) -> list[Bloco] | None:
+    try:
+        dado = _ler_json(caminho)
+        return [Bloco(b["texto"], b["ini"], b["fim"],
+                      None if b.get("palavras") is None else [Palavra(**p) for p in b["palavras"]]) for b in dado]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _pasta_do_video(cfg: Config, info: dict, tr: Trabalho) -> Path:
+    nome = re.sub(r"[^\w.-]", "_", str(info.get("id") or "")).strip("._")
+    return Path(cfg.pasta_saida) / (nome or tr.id)
+
+
+def _base(n: int, titulo: str) -> str:
+    return "%02d-%s" % (n, nome_de_arquivo(titulo) or "corte")
+
+
+def _proxima_versao(cortes: Path, n: int) -> int:
+    """Maior versão já gravada do corte NN (o arquivo sem sufixo conta como 1) + 1; 1 se não há nenhuma."""
+    maior = 0
+    for arq in cortes.glob("%02d-*.mp4" % n):
+        if arq.name.endswith(".parcial.mp4"):
+            continue
+        achado = re.search(r"-v(\d+)$", arq.stem)
+        maior = max(maior, int(achado.group(1)) if achado else 1)
+    return maior + 1
+
+
+# ---------------------------------------------------------------- render de um corte
+
+def _renderizar(m: Momento, base: str, pasta: Path, info: dict, audio: Path, blocos: list[Bloco],
+                cookies: str | None) -> Path:
+    """Baixa (ou reaproveita) o trecho e grava cortes/<base>.mp4, o -conferir.jpg e o .txt."""
+    cortes = pasta / "cortes"
+    cortes.mkdir(parents=True, exist_ok=True)
+    trecho = baixar_trecho(info, pasta, m.n, m.ini, m.fim, cookies)
+    dur = m.fim - m.ini
+    t0 = achar_t0(trecho, audio, m.ini)
+    pls = planos(trecho, t0, dur, m.layout, m.camera)
+    estilo = carregar_estilo(pasta / "estilo.json")
+    saida = cortes / (base + ".mp4")
+    parcial = cortes / (base + ".parcial.mp4")  # só vira o .mp4 se o render terminar
+    try:
+        montar(trecho, t0, dur, pls, blocos, m, estilo, parcial, cortes / (base + "-conferir.jpg"))
+        os.replace(parcial, saida)
+    finally:
+        parcial.unlink(missing_ok=True)
+    _escrever_txt(m, base, cortes, info)
+    return saida
+
+
+def _escrever_txt(m: Momento, base: str, cortes: Path, info: dict) -> None:
+    (cortes / (base + ".txt")).write_text(texto_do_post(m, info, link_com_tempo(info, m.ini)) + "\n",
+                                          encoding="utf-8")
+
+
+def _trecho_baixado(m: Momento) -> list[float]:
+    return [max(0.0, m.ini - MARGEM), m.fim + MARGEM]
+
+
+def _mensagem_de(e: BaseException) -> str:
+    if isinstance(e, ERROS_CONHECIDOS):
+        return str(e)
+    log.error("Erro inesperado (%s)", type(e).__name__, exc_info=e)
+    return "Erro inesperado: %s" % type(e).__name__
+
+
+# ---------------------------------------------------------------- o pipeline
+
+def rodar(tr: Trabalho, cfg: Config, avisar: Callable[[Trabalho], None]) -> None:
+    """Roda todas as etapas. Nunca levanta exceção: erro vira estado="erro" com a mensagem em português."""
+    inicio = {"baixando": 0.0, "transcrevendo": 0.1, "escolhendo": 0.5, "cortando": 0.7}
+
+    def marcar(estado: str | None = None, fracao: float | None = None, mensagem: str | None = None) -> None:
+        if estado is not None:
+            tr.estado = estado
+        if tr.estado == "pronto":
+            tr.progresso = 1.0
+        elif fracao is not None and tr.estado in inicio:
+            tr.progresso = round(inicio[tr.estado] + PESOS[tr.estado] * min(1.0, max(0.0, fracao)), 4)
+        if mensagem is not None:
+            tr.mensagem = mensagem
+        try:
+            tr.salvar()
+        except OSError:
+            log.warning("Não consegui salvar trabalho.json em %s", tr.pasta)
+        avisar(tr)
+
+    try:
+        _etapas(tr, cfg, marcar)
+    except Exception as e:  # noqa: BLE001 — a fila nunca pode travar
+        marcar("erro", mensagem=_mensagem_de(e))
+
+
+def _etapas(tr: Trabalho, cfg: Config, marcar) -> None:
+    # ---- baixar
+    provisoria = Path(cfg.pasta_saida) / PASTA_NOVOS / tr.id
+    tr.pasta = tr.pasta or provisoria
+    marcar("baixando", 0.0, "Lendo o vídeo…")
+    info = baixar_info(tr.link, provisoria, tr.cookies)
+    pasta = _pasta_do_video(cfg, info, tr)
+    pasta.mkdir(parents=True, exist_ok=True)
+    _escrever_json(pasta / "info.json", info)
+    shutil.rmtree(provisoria, ignore_errors=True)
+    tr.pasta = pasta
+    marcar(fracao=0.1, mensagem="Baixando o áudio…")
+    audio = baixar_audio(info, pasta, tr.cookies)
+    marcar(fracao=0.7, mensagem="Lendo o chat…")
+    chat = baixar_chat(info, pasta, tr.cookies)
+    marcar(fracao=1.0)
+
+    # ---- transcrever
+    marcar("transcrevendo", 0.0, "Transcrevendo…")
+    t = transcrever(audio, pasta, cfg, lingua=info.get("lingua"), progresso=lambda p: marcar(fracao=p))
+    marcar(fracao=1.0)
+
+    # ---- escolher
+    marcar("escolhendo", 0.0, "Procurando os melhores momentos…")
+    mantidos, quase, anteriores = _escolha(tr, cfg, pasta, t, info, audio, chat, marcar)
+    if tr.gancho is False:
+        mantidos = [dataclasses.replace(m, gancho="") for m in mantidos]
+        quase = [dataclasses.replace(m, gancho="") for m in quase]
+    _escrever_json(pasta / "quase.json", [asdict(m) for m in quase])
+    marcar(fracao=1.0)
+    if not mantidos:
+        _escrever_json(pasta / "momentos.json", [])
+        marcar("pronto", 1.0, "Pronto, mas nenhum momento passou de 60 pontos. "
+                              "O vídeo pode não ter fala com momentos fortes o bastante.")
+        return
+
+    # ---- cortar
+    marcar("cortando", 0.0, "Montando os cortes…")
+    garantir_recursos()
+    entradas = _cortar_todos(tr, cfg, pasta, t, info, audio, mantidos, anteriores, marcar)
+    falhas = [e for e in entradas if e["erro"]]
+    if len(falhas) == len(entradas):
+        marcar("erro", mensagem=falhas[0]["erro"])
+    elif falhas:
+        marcar("pronto", 1.0, "Pronto: %d de %d cortes falharam (%s)."
+               % (len(falhas), len(entradas), falhas[0]["erro"]))
+    else:
+        marcar("pronto", 1.0, "Pronto: 1 corte." if len(entradas) == 1 else "Pronto: %d cortes." % len(entradas))
+
+
+def _escolha(tr: Trabalho, cfg: Config, pasta: Path, t: Transcricao, info: dict, audio: Path,
+             chat: list[float], marcar) -> tuple[list[Momento], list[Momento], dict[int, dict]]:
+    """Reaproveita a escolha anterior quando os parâmetros são os mesmos (mantém as edições do regerar).
+    Devolve (mantidos, quase, entradas anteriores do momentos.json por número do corte)."""
+    params = {"lingua_saida": tr.lingua_saida, "quantos": tr.quantos, "gancho": tr.gancho}
+    try:
+        if _ler_json(pasta / "escolha.json") == params:
+            entradas = _ler_json(pasta / "momentos.json")
+            return ([_momento_de(d) for d in entradas], [_momento_de(d) for d in _ler_json(pasta / "quase.json")],
+                    {d["n"]: d for d in entradas})
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    picos = picos_de_volume(audio) + picos_de_chat(chat)
+    marcar(fracao=0.2)
+    janelas = montar_janelas(t, picos)
+    mantidos, quase = escolher(janelas, t, info, cfg, tr.lingua_saida, tr.quantos)
+    (pasta / "escolha.json").unlink(missing_ok=True)  # só vale depois que momentos.json for gravado
+    return mantidos, quase, {}
+
+
+def _cortar_todos(tr: Trabalho, cfg: Config, pasta: Path, t: Transcricao, info: dict, audio: Path,
+                  mantidos: list[Momento], anteriores: dict[int, dict], marcar) -> list[dict]:
+    cortes = pasta / "cortes"
+    cortes.mkdir(parents=True, exist_ok=True)
+    entradas = [dict(asdict(m), arquivo=None, erro=None,
+                     trecho=anteriores.get(m.n, {}).get("trecho") or _trecho_baixado(m)) for m in mantidos]
+
+    def gravar() -> None:
+        _escrever_json(pasta / "momentos.json", entradas)
+
+    gravar()
+    _escrever_json(pasta / "escolha.json",
+                   {"lingua_saida": tr.lingua_saida, "quantos": tr.quantos, "gancho": tr.gancho})
+    estilo = carregar_estilo(pasta / "estilo.json")
+    for i, (m, entrada) in enumerate(zip(mantidos, entradas)):
+        marcar(fracao=i / len(mantidos), mensagem="Montando o corte %d de %d…" % (i + 1, len(mantidos)))
+        base = _base(m.n, m.titulo)
+        pronto = cortes / (base + ".mp4")
+        anterior = anteriores.get(m.n, {}).get("arquivo")
+        if anterior and (pasta / anterior).exists():  # a versão mais nova, de um regerar
+            pronto = pasta / anterior
+            base = pronto.stem
+        try:
+            if pronto.exists():  # R4: um corte já entregue nunca é renderizado de novo
+                _escrever_txt(m, base, cortes, info)
+            else:
+                blocos = blocos_do_corte(m, t, tr.lingua_saida, cfg, estilo.palavras_por_bloco)
+                _salvar_blocos(pasta / "legendas" / ("%02d.json" % m.n), blocos)
+                pronto = _renderizar(m, base, pasta, info, audio, blocos, tr.cookies)
+            entrada["arquivo"] = pronto.relative_to(pasta).as_posix()
+        except Exception as e:  # noqa: BLE001 — um corte que falha não derruba os outros
+            entrada["erro"] = _mensagem_de(e)
+            log.warning("Corte %d falhou: %s", m.n, entrada["erro"])
+        gravar()
+    marcar(fracao=1.0)
+    return entradas
+
+
+# ---------------------------------------------------------------- regerar um corte
+
+def regerar(tr: Trabalho, n: int, mudancas: dict, cfg: Config) -> Path:
+    """Aplica as mudanças ao corte `n` e grava uma versão nova (NN-titulo-vK.mp4); nunca sobrescreve.
+    Levanta ValueError (mensagem em português) para pedidos inválidos e os erros das etapas como vierem."""
+    if tr.pasta is None:
+        raise ValueError("Esse trabalho ainda não tem pasta.")
+    pasta = Path(tr.pasta)
+    desconhecidas = set(mudancas) - MUDANCAS
+    if desconhecidas:
+        raise ValueError("Mudança não reconhecida: %s." % ", ".join(sorted(desconhecidas)))
+    entradas = _ler_json(pasta / "momentos.json")
+    achadas = [e for e in entradas if e.get("n") == n]
+    if not achadas:
+        raise ValueError("O corte %d não existe nesse trabalho." % n)
+    entrada = achadas[0]
+    antes = _momento_de(entrada)
+    m = _aplicar(antes, mudancas)
+
+    info = _ler_json(pasta / "info.json")
+    audio = baixar_audio(info, pasta, tr.cookies)
+    t = transcrever(audio, pasta, cfg)  # vem do cache
+    mudou_tempo = (m.ini, m.fim) != (antes.ini, antes.fim)
+    trecho = entrada.get("trecho") or _trecho_baixado(antes)
+    if m.ini < trecho[0] or m.fim > trecho[1]:  # saiu do trecho baixado: baixa de novo
+        (pasta / "trechos" / ("%02d.mp4" % n)).unlink(missing_ok=True)
+        trecho = _trecho_baixado(m)
+    caminho_blocos = pasta / "legendas" / ("%02d.json" % n)
+    blocos = None if mudou_tempo else _ler_blocos(caminho_blocos)
+    if blocos is None:
+        estilo = carregar_estilo(pasta / "estilo.json")
+        blocos = blocos_do_corte(m, t, tr.lingua_saida, cfg, estilo.palavras_por_bloco)
+        _salvar_blocos(caminho_blocos, blocos)
+
+    garantir_recursos()
+    cortes = pasta / "cortes"
+    cortes.mkdir(parents=True, exist_ok=True)
+    versao = _proxima_versao(cortes, n)
+    base = _base(n, m.titulo) + ("-v%d" % versao if versao > 1 else "")
+    saida = _renderizar(m, base, pasta, info, audio, blocos, tr.cookies)
+
+    entrada.clear()
+    entrada.update(dict(asdict(m), arquivo=saida.relative_to(pasta).as_posix(), erro=None, trecho=trecho))
+    _escrever_json(pasta / "momentos.json", entradas)
+    return saida
+
+
+def _aplicar(m: Momento, mudancas: dict) -> Momento:
+    troca: dict = {}
+    for campo in ("gancho", "titulo", "post"):
+        if campo in mudancas:
+            troca[campo] = " ".join(str(mudancas[campo] or "").split()) if campo != "post" \
+                else str(mudancas[campo] or "").strip()
+    if "gancho" in troca:
+        troca["gancho"] = troca["gancho"].upper()
+    if "layout" in mudancas:
+        if mudancas["layout"] not in LAYOUTS:
+            raise ValueError("Layout inválido: use auto, camera, cheia ou centro.")
+        troca["layout"] = mudancas["layout"]
+    if "camera" in mudancas:
+        cam = mudancas["camera"]
+        if cam is not None:
+            try:
+                cam = tuple(int(round(float(v))) for v in cam)
+            except (TypeError, ValueError):
+                cam = ()
+            if len(cam) != 4 or cam[2] <= 0 or cam[3] <= 0 or min(cam) < 0:
+                raise ValueError("Caixa da câmera inválida: use x, y, largura e altura.")
+        troca["camera"] = cam
+    try:
+        ini = m.ini + float(mudancas.get("ini_delta") or 0.0)
+        fim = m.fim + float(mudancas.get("fim_delta") or 0.0)
+    except (TypeError, ValueError):
+        raise ValueError("Ajuste de tempo inválido.") from None
+    if ini < 0:
+        raise ValueError("O corte não pode começar antes do início do vídeo.")
+    if not DUR_MIN <= round(fim - ini, 3) <= DUR_MAX:
+        raise ValueError("O corte precisa ter entre 15 e 60 segundos (ficaria com %.0f s)." % (fim - ini))
+    troca["ini"], troca["fim"] = round(ini, 3), round(fim, 3)
+    return dataclasses.replace(m, **troca)
