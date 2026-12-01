@@ -94,11 +94,19 @@ def _encoders() -> str:
                           encoding="utf-8", errors="replace").stdout
 
 
+SOFTWARE = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "19"]
+_so_software = False  # vira True quando o VideoToolbox falha: o resto do processo usa libx264
+
+
 @lru_cache(maxsize=1)
 def codificador() -> list[str]:
     if "h264_videotoolbox" in _encoders():
         return ["-c:v", "h264_videotoolbox", "-b:v", "9M"]
-    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "19"]
+    return list(SOFTWARE)
+
+
+def codificador_atual() -> list[str]:
+    return list(SOFTWARE) if _so_software else codificador()
 
 
 # ---------- o que aparece quando ----------
@@ -165,7 +173,25 @@ def _gancho_no_tempo(img: np.ndarray, t: float) -> tuple[np.ndarray, int, int]:
 
 def montar(trecho: Path, t0: float, dur: float, planos: list[Plano], blocos: list[Bloco], momento: Momento,
            estilo: textos.Estilo, saida: Path, folha: Path) -> None:
-    """Grava o corte (H.264 + AAC, só o áudio original) e a folha de conferência com 6 quadros."""
+    """Grava o corte (H.264 + AAC, só o áudio original) e a folha de conferência com 6 quadros.
+    Se o VideoToolbox falhar (comum em Mac Intel antigo), grava de novo com libx264 e passa a usá-lo."""
+    global _so_software
+    cod = codificador_atual()
+    codigo, erro, minis = _gravar(trecho, t0, dur, planos, blocos, momento, estilo, saida, cod)
+    if codigo != 0 and "h264_videotoolbox" in cod:
+        _so_software = True
+        codigo, erro, minis = _gravar(trecho, t0, dur, planos, blocos, momento, estilo, saida, SOFTWARE)
+    if codigo != 0:
+        raise RuntimeError("O ffmpeg não conseguiu montar o corte: " + erro)
+    if minis:
+        ok, dado = cv2.imencode(".jpg", np.hstack(minis), [cv2.IMWRITE_JPEG_QUALITY, 88])
+        if ok:
+            Path(folha).write_bytes(dado.tobytes())
+
+
+def _gravar(trecho: Path, t0: float, dur: float, planos: list[Plano], blocos: list[Bloco], momento: Momento,
+            estilo: textos.Estilo, saida: Path, cod: list[str]) -> tuple[int, str, list[np.ndarray]]:
+    """Desenha os quadros e manda para o ffmpeg. Devolve (código de saída, fim do stderr, miniaturas)."""
     cap = cv2.VideoCapture(str(trecho))
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -182,7 +208,7 @@ def montar(trecho: Path, t0: float, dur: float, planos: list[Plano], blocos: lis
     som = "loudnorm=I=-14:TP=-1.5:LRA=11,afade=t=in:d=0.04,afade=t=out:st=%.3f:d=0.1" % max(0.0, dur_real - 0.1)
     cmd = [_ffmpeg(), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", "%dx%d" % (L, A), "-r", str(FPS),
            "-i", "-", "-ss", "%.3f" % t0, "-t", "%.3f" % dur_real, "-i", str(trecho),
-           "-map", "0:v", "-map", "1:a:0", "-af", som] + codificador() + [
+           "-map", "0:v", "-map", "1:a:0", "-af", som] + cod + [
            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart",
            "-shortest", str(saida)]
     img_gancho = textos.imagem_do_gancho(momento.gancho, estilo) if momento.gancho else None
@@ -233,12 +259,9 @@ def montar(trecho: Path, t0: float, dur: float, planos: list[Plano], blocos: lis
             except BrokenPipeError:
                 pass
             enc.wait()
+        texto = ""
         if enc.returncode != 0:
             erro.seek(0, 2)
             erro.seek(max(0, erro.tell() - 1500))
-            raise RuntimeError("O ffmpeg não conseguiu montar o corte: " + erro.read().decode("utf-8", "replace").strip())
-    minis = [m for m in guardar.values() if m is not None]
-    if minis:
-        ok, dado = cv2.imencode(".jpg", np.hstack(minis), [cv2.IMWRITE_JPEG_QUALITY, 88])
-        if ok:
-            Path(folha).write_bytes(dado.tobytes())
+            texto = erro.read().decode("utf-8", "replace").strip()
+    return enc.returncode, texto, [m for m in guardar.values() if m is not None]

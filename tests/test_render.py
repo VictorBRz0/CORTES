@@ -125,6 +125,35 @@ def test_codificador_prefere_videotoolbox(monkeypatch):
     mt.codificador.cache_clear()
 
 
+def test_videotoolbox_falha_cai_para_libx264(anton, trecho, tmp_path, monkeypatch):
+    """O ffmpeg deste computador não tem VideoToolbox: ele falha de verdade, como num Mac Intel antigo."""
+    mt.codificador.cache_clear()
+    monkeypatch.setattr(mt, "_encoders", lambda: " V....D h264_videotoolbox  VideoToolbox\n V....D libx264 x")
+    monkeypatch.setattr(mt, "_so_software", False)
+    usados = []
+    original = mt._gravar
+
+    def espia(*a):
+        usados.append(a[-1][1])
+        return original(*a)
+
+    monkeypatch.setattr(mt, "_gravar", espia)
+    saida, _ = _montar(trecho, tmp_path, _momento())
+    v = [s for s in _probe(saida)["streams"] if s["codec_type"] == "video"][0]
+    assert v["codec_name"] == "h264" and (v["width"], v["height"]) == (1080, 1920)
+    assert usados == ["h264_videotoolbox", "libx264"]
+    _montar(trecho, tmp_path, _momento())  # a escolha fica guardada: não tenta o VideoToolbox de novo
+    assert usados == ["h264_videotoolbox", "libx264", "libx264"]
+    mt.codificador.cache_clear()
+
+
+def test_falha_de_libx264_continua_sendo_erro(anton, trecho, tmp_path, monkeypatch):
+    monkeypatch.setattr(mt, "_so_software", False)
+    monkeypatch.setattr(mt, "codificador", lambda: ["-c:v", "codificador_que_nao_existe"])
+    with pytest.raises(RuntimeError, match="O ffmpeg não conseguiu montar o corte"):
+        _montar(trecho, tmp_path, _momento())
+
+
 # ---------- gancho e título ----------
 
 def test_gancho_depois_titulo():
