@@ -31,21 +31,21 @@ def carregar_config(caminho: Path | None = None) -> Config:
             dados = tomllib.load(f)
     except FileNotFoundError:
         raise ErroConfig(
-            f"Arquivo de configuracao nao encontrado: {caminho}. "
+            f"Arquivo de configuração não encontrado: {caminho}. "
             "Crie-o com suas chaves (groq_key, anthropic_key)."
         ) from None
     except tomllib.TOMLDecodeError as e:
-        raise ErroConfig(f"Arquivo de configuracao invalido ({caminho}): {e}") from None
+        raise ErroConfig(f"Arquivo de configuração inválido ({caminho}): {e}") from None
 
     transcritor = dados.get("transcritor", "groq")
     if transcritor not in ("groq", "openai"):
         raise ErroConfig(
-            f"transcritor deve ser 'groq' ou 'openai', nao '{transcritor}'."
+            f"transcritor deve ser 'groq' ou 'openai', não '{transcritor}'."
         )
     if not dados.get(f"{transcritor}_key"):
         raise ErroConfig(
             f"Falta a chave '{transcritor}_key' no arquivo {caminho} "
-            f"(necessaria para o transcritor '{transcritor}')."
+            f"(necessária para o transcritor '{transcritor}')."
         )
     if not dados.get("anthropic_key"):
         raise ErroConfig(f"Falta a chave 'anthropic_key' no arquivo {caminho}.")

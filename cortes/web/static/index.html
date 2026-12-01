@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cortes Virais</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='9' y='2' width='14' height='28' rx='3' fill='%23FF3D6E'/%3E%3Cpath d='M4 20 L28 12' stroke='%231E1B3A' stroke-width='3'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="topo">
+  <h1 class="marca" aria-label="Cortes Virais">
+    <span class="marca-corte" aria-hidden="true" data-texto="Cortes Virais">Cortes Virais<i class="marca-fio"></i></span>
+  </h1>
+  <p class="pasta" id="pasta" hidden></p>
+</header>
+
+<main>
+  <div class="aviso-config" id="aviso-config" role="alert" hidden>
+    <strong>Falta configurar o Cortes Virais.</strong>
+    <p id="aviso-config-msg"></p>
+    <p>Abra o arquivo <code id="aviso-config-caminho">~/.cortes-virais/config.toml</code>, coloque suas chaves
+      (<code>groq_key</code> e <code>anthropic_key</code>) e recarregue esta página.</p>
+  </div>
+
+  <section class="novo" aria-labelledby="novo-titulo">
+    <h2 id="novo-titulo" class="novo-titulo">Qual vídeo vamos cortar?</h2>
+    <form id="form-novo" autocomplete="off" novalidate>
+      <label class="link-campo">
+        <span class="sr">Link do vídeo</span>
+        <input id="link" type="url" inputmode="url" placeholder="Cole aqui o link do vídeo ou da live (YouTube, Twitch, Kick…)" required>
+      </label>
+
+      <div class="opcoes">
+        <div class="opcao">
+          <span class="opcao-nome" id="quantos-nome">Quantos cortes</span>
+          <div class="passo" role="group" aria-labelledby="quantos-nome">
+            <button type="button" class="passo-btn" data-passo="-1" aria-label="Menos um corte">−</button>
+            <output id="quantos" aria-live="polite">3</output>
+            <button type="button" class="passo-btn" data-passo="1" aria-label="Mais um corte">+</button>
+          </div>
+        </div>
+
+        <div class="opcao">
+          <span class="opcao-nome" id="lingua-nome">Língua dos cortes</span>
+          <div class="segmentos" role="radiogroup" aria-labelledby="lingua-nome">
+            <label><input type="radio" name="lingua" value="pt" checked><span>Português</span></label>
+            <label><input type="radio" name="lingua" value="en"><span>Inglês</span></label>
+          </div>
+        </div>
+
+        <label class="opcao interruptor">
+          <input type="checkbox" id="gancho" checked>
+          <span class="interruptor-trilho" aria-hidden="true"></span>
+          <span class="opcao-nome">Gancho na tela<small>frase curta nos 3 primeiros segundos</small></span>
+        </label>
+
+        <details class="opcao mais">
+          <summary>Login do site</summary>
+          <label class="mais-campo">O site pede login? Escolha o navegador em que você está logado:
+            <select id="cookies">
+              <option value="">Não precisa</option>
+              <option value="chrome">Chrome</option>
+              <option value="safari">Safari</option>
+              <option value="firefox">Firefox</option>
+              <option value="edge">Edge</option>
+              <option value="brave">Brave</option>
+            </select>
+          </label>
+        </details>
+      </div>
+
+      <div class="estimativa" id="estimativa" aria-live="polite" hidden></div>
+
+      <div class="acoes-novo">
+        <button type="submit" class="btn btn-principal" id="comecar" disabled>Começar os cortes</button>
+        <p class="dica" id="dica-comecar">Cole um link para ver a duração e o custo antes de começar.</p>
+      </div>
+    </form>
+  </section>
+
+  <section class="trabalhos" aria-labelledby="trabalhos-titulo">
+    <h2 id="trabalhos-titulo">Trabalhos</h2>
+    <ol class="lista" id="lista"></ol>
+    <p class="vazio" id="lista-vazia">Nenhum trabalho ainda. Quando você começar um, ele aparece aqui com o andamento.</p>
+  </section>
+
+  <section class="revisao" id="revisao" aria-live="polite" hidden></section>
+</main>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<template id="tpl-corte">
+  <article class="corte">
+    <div class="tela">
+      <video controls preload="metadata" playsinline></video>
+      <p class="tela-vazia" hidden></p>
+    </div>
+    <div class="editor">
+      <header class="corte-topo">
+        <h3 class="corte-titulo"></h3>
+        <span class="nota"></span>
+      </header>
+      <p class="corte-tempo"></p>
+      <p class="motivo"></p>
+      <p class="corte-erro" hidden></p>
+
+      <div class="campo">
+        <label><span>Gancho</span><small class="contador" data-de="gancho"></small>
+          <input type="text" data-campo="gancho" maxlength="80"></label>
+      </div>
+      <div class="campo">
+        <label><span>Título</span><small class="contador" data-de="titulo"></small>
+          <input type="text" data-campo="titulo" maxlength="80"></label>
+      </div>
+      <div class="campo">
+        <label><span>Texto do post</span><small class="contador" data-de="post"></small>
+          <textarea data-campo="post" rows="4" maxlength="400"></textarea></label>
+      </div>
+      <div class="copiar-linha">
+        <button type="button" class="btn btn-secundario" data-acao="copiar">Copiar post</button>
+        <small>Copia o post salvo com as hashtags e o crédito ao canal.</small>
+      </div>
+
+      <fieldset class="tempo">
+        <legend>Tempo do corte</legend>
+        <div class="tempo-lado">
+          <span>Início</span>
+          <button type="button" class="btn-mini" data-tempo="ini" data-delta="-2">−2 s</button>
+          <button type="button" class="btn-mini" data-tempo="ini" data-delta="2">+2 s</button>
+          <output data-mostra="ini"></output>
+        </div>
+        <div class="tempo-lado">
+          <span>Fim</span>
+          <button type="button" class="btn-mini" data-tempo="fim" data-delta="-2">−2 s</button>
+          <button type="button" class="btn-mini" data-tempo="fim" data-delta="2">+2 s</button>
+          <output data-mostra="fim"></output>
+        </div>
+      </fieldset>
+
+      <fieldset class="layout">
+        <legend>Montagem da tela</legend>
+        <div class="segmentos segmentos-layout"></div>
+      </fieldset>
+
+      <fieldset class="camera">
+        <legend>Caixa da câmera</legend>
+        <p class="dica">Arraste sobre a imagem para marcar onde está a câmera do streamer. Ela vai para a parte de cima do corte.</p>
+        <div class="quadro">
+          <img alt="Quadro do vídeo original para marcar a câmera" draggable="false">
+          <div class="caixa" hidden></div>
+        </div>
+        <div class="camera-acoes">
+          <output class="camera-info"></output>
+          <button type="button" class="btn-mini" data-acao="limpar-camera">Deixar automático</button>
+        </div>
+      </fieldset>
+
+      <div class="regerar-linha">
+        <button type="button" class="btn btn-principal" data-acao="regerar" disabled>Regerar corte</button>
+        <span class="regerar-status" aria-live="polite"></span>
+      </div>
+      <p class="arquivo-linha"></p>
+    </div>
+  </article>
+</template>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

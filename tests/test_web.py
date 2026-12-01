@@ -1,0 +1,239 @@
+import json
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from cortes.baixar import ErroDownload
+from cortes.config import Config, ErroConfig
+from cortes.web import app as web
+
+INFO = {"id": "abc123", "titulo": "Live boa", "canal": "Fulano", "duracao": 7200,
+        "link": "https://www.youtube.com/watch?v=abc123", "site": "Youtube", "lingua": "pt"}
+LINK = "https://www.youtube.com/watch?v=abc123"
+
+
+def _momento(n, titulo, arquivo):
+    return {"n": n, "ini": 100.0 * n, "fim": 100.0 * n + 30, "nota": 80, "motivo": "motivo", "titulo": titulo,
+            "gancho": "ELE NÃO ACREDITOU", "post": "O streamer travou.", "hashtags": ["a", "b", "c", "d"],
+            "layout": "auto", "camera": None, "arquivo": arquivo, "erro": None, "trecho": [0, 1]}
+
+
+@pytest.fixture
+def cfg(tmp_path):
+    return Config(groq_key="g", openai_key=None, anthropic_key="a", pasta_saida=tmp_path / "saida")
+
+
+@pytest.fixture
+def casa(tmp_path, monkeypatch):
+    casa = tmp_path / "casa"
+    monkeypatch.setenv("CORTES_HOME", str(casa))
+    return casa
+
+
+@pytest.fixture
+def falso(monkeypatch, cfg):
+    """rodar falso: escreve um trabalho pronto com dois cortes; pode ser segurado por um Event."""
+    ctl = {"segurar": None, "rodados": []}
+
+    def rodar(tr, cfg_, avisar):
+        ctl["rodados"].append(tr.id)
+        tr.estado = "baixando"
+        avisar(tr)
+        if ctl["segurar"] is not None:
+            ctl["segurar"].wait(5)
+        pasta = cfg_.pasta_saida / "abc123"
+        (pasta / "cortes").mkdir(parents=True, exist_ok=True)
+        (pasta / "info.json").write_text(json.dumps(INFO), encoding="utf-8")
+        (pasta / "cortes" / "01-x.mp4").write_bytes(b"mp4")
+        (pasta / "cortes" / "01-x.txt").write_text("O streamer travou.\n\n#a #b\n\n🎥 @Fulano", encoding="utf-8")
+        (pasta / "momentos.json").write_text(json.dumps([_momento(1, "X", "cortes/01-x.mp4")]), encoding="utf-8")
+        (pasta / "quase.json").write_text(json.dumps([_momento(2, "Quase", None)]), encoding="utf-8")
+        tr.pasta = pasta
+        tr.estado, tr.progresso, tr.mensagem = "pronto", 1.0, "Pronto: 1 corte."
+        avisar(tr)
+
+    monkeypatch.setattr(web, "rodar", rodar)
+    monkeypatch.setattr(web, "baixar_info", lambda link, pasta, cookies=None: dict(INFO))
+    return ctl
+
+
+@pytest.fixture
+def cliente(cfg, casa, falso):
+    with TestClient(web.criar_app(obter_config=lambda: cfg)) as c:
+        yield c
+
+
+def _esperar(cliente, id_, estados, timeout=5.0):
+    fim = time.time() + timeout
+    while time.time() < fim:
+        d = cliente.get("/api/trabalhos/%s" % id_).json()
+        if d["estado"] in estados:
+            return d
+        time.sleep(0.02)
+    raise AssertionError("trabalho %s não chegou em %s (está %s)" % (id_, estados, d["estado"]))
+
+
+def _novo(cliente, **kw):
+    r = cliente.post("/api/trabalhos", json=dict({"link": LINK}, **kw))
+    assert r.status_code == 200, r.text
+    return r.json()["id"]
+
+
+def test_cria_trabalho(cliente):
+    id_ = _novo(cliente, quantos=2, lingua_saida="en", gancho=False)
+    d = cliente.get("/api/trabalhos/%s" % id_).json()
+    assert d["estado"] in ("fila", "baixando", "pronto")
+    assert d["quantos"] == 2 and d["lingua_saida"] == "en" and d["gancho"] is False
+    d = _esperar(cliente, id_, ("pronto",))
+    assert d["titulo"] == "Live boa"
+    assert [m["n"] for m in d["momentos"]] == [1]
+    m = d["momentos"][0]
+    assert m["video"] == "/arquivos/abc123/cortes/01-x.mp4"
+    assert m["texto_post"].startswith("O streamer travou.")
+    assert [q["titulo"] for q in d["quase"]] == ["Quase"]
+    assert [t["id"] for t in cliente.get("/api/trabalhos").json()] == [id_]
+
+
+def test_link_vazio(cliente):
+    r = cliente.post("/api/trabalhos", json={"link": "  "})
+    assert r.status_code == 422
+    assert "link" in r.json()["erro"].lower()
+    r = cliente.post("/api/trabalhos", json={"link": LINK, "quantos": "muitos"})
+    assert r.status_code == 422 and "inválid" in r.json()["erro"]
+    assert cliente.get("/api/trabalhos").json() == []
+
+
+def test_fila_um_por_vez(cliente, falso):
+    falso["segurar"] = threading.Event()
+    a = _novo(cliente)
+    _esperar(cliente, a, ("baixando",))
+    b = _novo(cliente)
+    time.sleep(0.2)
+    assert cliente.get("/api/trabalhos/%s" % b).json()["estado"] == "fila"
+    assert falso["rodados"] == [a]
+    falso["segurar"].set()
+    _esperar(cliente, a, ("pronto",))
+    _esperar(cliente, b, ("pronto",))
+    assert falso["rodados"] == [a, b]
+
+
+def test_regerar_endpoint(cliente, monkeypatch, cfg):
+    id_ = _novo(cliente)
+    _esperar(cliente, id_, ("pronto",))
+    chamadas = []
+
+    def regerar(tr, n, mudancas, cfg_):
+        chamadas.append((tr.id, n, mudancas))
+        saida = tr.pasta / "cortes" / "01-x-v2.mp4"
+        saida.write_bytes(b"v2")
+        return saida
+
+    monkeypatch.setattr(web, "regerar", regerar)
+    mud = {"gancho": "NOVO", "ini_delta": -2, "layout": "camera", "camera": [1, 2, 30, 40]}
+    r = cliente.post("/api/trabalhos/%s/cortes/1" % id_, json={"mudancas": mud})
+    assert r.status_code == 200, r.text
+    assert chamadas == [(id_, 1, mud)]
+    assert r.json()["arquivo"].endswith("01-x-v2.mp4") and "-v2" in r.json()["arquivo"]
+
+    def recusa(tr, n, mudancas, cfg_):
+        raise ValueError("O corte precisa ter entre 15 e 60 segundos (ficaria com 70 s).")
+
+    monkeypatch.setattr(web, "regerar", recusa)
+    r = cliente.post("/api/trabalhos/%s/cortes/1" % id_, json={"mudancas": {"fim_delta": 40}})
+    assert r.status_code == 400 and "entre 15 e 60" in r.json()["erro"]
+
+    def quebra(tr, n, mudancas, cfg_):
+        raise ErroDownload("Não consegui baixar o trecho 1")
+
+    monkeypatch.setattr(web, "regerar", quebra)
+    r = cliente.post("/api/trabalhos/%s/cortes/1" % id_, json={"mudancas": {}})
+    assert r.status_code == 500 and r.json()["erro"] == "Não consegui baixar o trecho 1"
+    assert cliente.post("/api/trabalhos/nao-existe/cortes/1", json={"mudancas": {}}).status_code == 404
+
+
+def test_promover_endpoint(cliente, monkeypatch):
+    id_ = _novo(cliente)
+    _esperar(cliente, id_, ("pronto",))
+    chamadas = []
+
+    def promover(tr, k, cfg_):
+        chamadas.append((tr.id, k))
+        return tr.pasta / "cortes" / "02-quase.mp4"
+
+    monkeypatch.setattr(web, "promover", promover)
+    r = cliente.post("/api/trabalhos/%s/quase/0" % id_)
+    assert r.status_code == 200, r.text
+    assert chamadas == [(id_, 0)] and r.json()["arquivo"] == "/arquivos/abc123/cortes/02-quase.mp4"
+
+
+def test_arquivos_fora_da_pasta(cliente, cfg, tmp_path):
+    (tmp_path / "segredo.txt").write_text("não", encoding="utf-8")
+    assert cliente.get("/arquivos/../../etc/passwd").status_code == 404
+    assert cliente.get("/arquivos/%2e%2e/segredo.txt").status_code == 404
+    assert cliente.get("/arquivos/..%2fsegredo.txt").status_code == 404
+    assert cliente.get("/arquivos/nada.mp4").status_code == 404
+    (cfg.pasta_saida / "v").mkdir(parents=True)
+    (cfg.pasta_saida / "v" / "a.txt").write_text("ok", encoding="utf-8")
+    r = cliente.get("/arquivos/v/a.txt")
+    assert r.status_code == 200 and r.text == "ok"
+
+
+def test_estimar_e_canal_visto(cliente, casa):
+    r = cliente.get("/api/estimar", params={"link": LINK})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["duracao_s"] == 7200 and d["canal"] == "Fulano" and d["primeira_vez_do_canal"] is True
+    assert d["custo_usd"] == pytest.approx(0.08)
+    id_ = _novo(cliente)
+    _esperar(cliente, id_, ("pronto",))
+    assert cliente.get("/api/estimar", params={"link": LINK}).json()["primeira_vez_do_canal"] is False
+    assert json.loads((casa / "canais.json").read_text(encoding="utf-8")) == ["Fulano"]
+
+
+def test_estimar_erro_em_portugues(cliente, monkeypatch):
+    def falha(link, pasta, cookies=None):
+        raise ErroDownload("Esse link é de uma playlist ou canal. Envie o link de um único vídeo.")
+    monkeypatch.setattr(web, "baixar_info", falha)
+    r = cliente.get("/api/estimar", params={"link": LINK})
+    assert r.status_code == 400 and "playlist" in r.json()["erro"]
+    assert cliente.get("/api/estimar", params={"link": ""}).status_code == 422
+
+
+def test_config_invalida_nao_derruba(casa, falso):
+    def sem_config():
+        raise ErroConfig("Falta a chave 'anthropic_key' no arquivo /x/config.toml.")
+    with TestClient(web.criar_app(obter_config=sem_config)) as c:
+        assert c.get("/").status_code == 200
+        d = c.get("/api/config").json()
+        assert d["ok"] is False and "anthropic_key" in d["erro"] and d["caminho"].endswith("config.toml")
+        r = c.post("/api/trabalhos", json={"link": LINK})
+        assert r.status_code == 400 and "anthropic_key" in r.json()["erro"]
+
+
+def test_reinicio_marca_interrompido_e_tenta_de_novo(cfg, casa, falso):
+    falso["segurar"] = threading.Event()
+    with TestClient(web.criar_app(obter_config=lambda: cfg)) as c:
+        a = _novo(c)
+        _esperar(c, a, ("baixando",))
+    salvo = json.loads((casa / "trabalhos.json").read_text(encoding="utf-8"))
+    assert [t["id"] for t in salvo] == [a] and salvo[0]["estado"] == "baixando"
+    falso["segurar"].set()
+    time.sleep(0.1)  # o worker do app antigo termina; o estado salvo continua o de antes do reinício
+    salvo[0]["estado"] = "baixando"
+    (casa / "trabalhos.json").write_text(json.dumps(salvo), encoding="utf-8")
+    falso["segurar"] = None
+    with TestClient(web.criar_app(obter_config=lambda: cfg)) as c:
+        d = c.get("/api/trabalhos/%s" % a).json()
+        assert d["estado"] == "erro" and "Interrompido" in d["mensagem"]
+        assert c.post("/api/trabalhos/%s/tentar" % a).status_code == 200
+        _esperar(c, a, ("pronto",))
+
+
+def test_pagina_estatica(cliente):
+    r = cliente.get("/")
+    assert r.status_code == 200 and "Cortes Virais" in r.text
+    assert cliente.get("/static/app.js").status_code == 200
+    assert cliente.get("/static/app.css").status_code == 200

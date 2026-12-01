@@ -28,4 +28,4 @@ include = ["cortes*"]
 testpaths = ["tests"]
 
 [tool.setuptools.package-data]
-cortes = ["prompts/*.md"]
+cortes = ["prompts/*.md", "web/static/*"]

@@ -339,3 +339,32 @@ def test_regerar_limites_de_texto(cfg, etapas):
     with pytest.raises(ValueError, match="post tem 301 caracteres"):
         tb.regerar(tr, 1, {"post": "b" * 301}, cfg)
     assert len(etapas["montar"]) == 2
+
+
+def test_promover_quase(cfg, etapas):
+    tr, _ = _rodar(cfg)
+    saida = tb.promover(tr, 0, cfg)
+    assert saida == tr.pasta / "cortes" / "03-quase.mp4" and saida.exists()
+    assert (tr.pasta / "cortes" / "03-quase.txt").exists()
+    assert (tr.pasta / "trechos" / "03-quadro.jpg").exists()
+    momentos = json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8"))
+    assert [m["n"] for m in momentos] == [1, 2, 3]
+    assert momentos[2]["titulo"] == "Quase" and momentos[2]["arquivo"] == "cortes/03-quase.mp4"
+    assert json.loads((tr.pasta / "quase.json").read_text(encoding="utf-8")) == []
+    with pytest.raises(ValueError, match="quase"):
+        tb.promover(tr, 0, cfg)
+    # rodar de novo com os mesmos parâmetros mantém o promovido sem renderizar de novo
+    renders = len(etapas["montar"])
+    tb.rodar(tr, cfg, lambda t: None)
+    assert tr.estado == "pronto" and len(etapas["montar"]) == renders
+
+
+def test_promover_falha_nao_mexe_nas_listas(cfg, etapas, monkeypatch):
+    tr, _ = _rodar(cfg)
+    def montar(*a, **k):
+        raise RuntimeError("O ffmpeg não conseguiu montar o corte: x")
+    monkeypatch.setattr(tb, "montar", montar)
+    with pytest.raises(RuntimeError):
+        tb.promover(tr, 0, cfg)
+    assert len(json.loads((tr.pasta / "quase.json").read_text(encoding="utf-8"))) == 1
+    assert len(json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8"))) == 2

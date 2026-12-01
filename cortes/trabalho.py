@@ -448,3 +448,44 @@ def _aplicar(m: Momento, mudancas: dict) -> Momento:
     if problemas:
         raise ValueError("Não dá para regerar: " + "; ".join(problemas) + ".")
     return novo
+
+
+# ---------------------------------------------------------------- promover um "quase"
+
+def promover(tr: Trabalho, k: int, cfg: Config) -> Path:
+    """Tira o k-ésimo (a partir de 0) momento de quase.json, renderiza como o próximo corte e o põe no fim de
+    momentos.json. As listas só mudam se o render der certo. Levanta ValueError (em português) para k inválido."""
+    if tr.pasta is None:
+        raise ValueError("Esse trabalho ainda não tem pasta.")
+    pasta = Path(tr.pasta)
+    try:
+        quase = _ler_json(pasta / "quase.json")
+    except (OSError, ValueError):
+        quase = []
+    if not isinstance(k, int) or not 0 <= k < len(quase):
+        raise ValueError("Esse momento não está mais na lista dos quase entraram.")
+    try:
+        entradas = _ler_json(pasta / "momentos.json")
+    except (OSError, ValueError):
+        entradas = []
+    n = max([int(e.get("n", 0)) for e in entradas] + [0]) + 1
+    m = dataclasses.replace(_momento_de(quase[k]), n=n)
+
+    info = _ler_json(pasta / "info.json")
+    audio = baixar_audio(info, pasta, tr.cookies)
+    t = transcrever(audio, pasta, cfg)  # vem do cache
+    estilo = carregar_estilo(pasta / "estilo.json")
+    blocos = blocos_do_corte(m, t, tr.lingua_saida, cfg, estilo.palavras_por_bloco)
+    _salvar_blocos(pasta / "legendas" / ("%02d.json" % n), blocos)
+    garantir_recursos()
+    cortes = pasta / "cortes"
+    cortes.mkdir(parents=True, exist_ok=True)
+    versao = _proxima_versao(cortes, n)  # um NN antigo (de uma escolha arquivada) nunca é sobrescrito
+    base = _base(n, m.titulo) + ("-v%d" % versao if versao > 1 else "")
+    saida, trecho = _renderizar(m, base, pasta, info, audio, blocos, tr.cookies)
+
+    entradas.append(dict(asdict(m), arquivo=saida.relative_to(pasta).as_posix(), erro=None, trecho=trecho))
+    del quase[k]
+    _escrever_json(pasta / "momentos.json", entradas)
+    _escrever_json(pasta / "quase.json", quase)
+    return saida
