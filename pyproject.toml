@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cortes-virais"
+version = "0.1.0"
+description = "Transforma um link de video em cortes verticais virais"
+requires-python = ">=3.11"
+dependencies = [
+    "yt-dlp",
+    "httpx",
+    "anthropic",
+    "Pillow",
+    "opencv-python",
+    "numpy",
+    "fastapi",
+    "uvicorn",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["cortes*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
