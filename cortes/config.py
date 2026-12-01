@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -16,9 +16,9 @@ class ErroConfig(Exception):
 
 @dataclass
 class Config:
-    groq_key: str | None
-    openai_key: str | None
-    anthropic_key: str
+    groq_key: str | None = field(repr=False)
+    openai_key: str | None = field(repr=False)
+    anthropic_key: str = field(repr=False)
     modelo: str = "claude-sonnet-5-5"
     transcritor: Literal["groq", "openai"] = "groq"
     pasta_saida: Path = PASTA_SAIDA_PADRAO

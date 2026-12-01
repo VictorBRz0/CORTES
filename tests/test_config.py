@@ -48,3 +48,10 @@ def test_pasta_saida_personalizada(tmp_path):
     c = carregar_config(p)
     assert c.pasta_saida.name == "x"
     assert "~" not in str(c.pasta_saida)
+
+
+def test_repr_nao_vaza_chaves(tmp_path):
+    p = _toml(tmp_path, 'groq_key = "segredo-g"\nopenai_key = "segredo-o"\nanthropic_key = "segredo-a"\n')
+    texto = repr(carregar_config(p))
+    for chave in ("segredo-g", "segredo-o", "segredo-a"):
+        assert chave not in texto
