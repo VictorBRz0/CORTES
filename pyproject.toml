@@ -12,7 +12,7 @@ dependencies = [
     "httpx",
     "anthropic",
     "Pillow",
-    "opencv-python",
+    "opencv-python-headless",
     "numpy",
     "fastapi",
     "uvicorn",

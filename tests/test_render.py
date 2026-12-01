@@ -1,0 +1,284 @@
+import json
+import math
+import shutil
+import subprocess
+import wave
+from pathlib import Path
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from cortes.legendas import Bloco
+from cortes.render import layout, montar as mt, recursos, textos
+from cortes.tipos import Momento, Palavra
+
+FONTE_TESTE = Path(__file__).resolve().parents[1] / ".superpowers" / "probe" / "Anton-Regular.ttf"
+L, A = 1080, 1920
+
+
+@pytest.fixture(autouse=True)
+def assets(tmp_path, monkeypatch):
+    """Recursos numa pasta temporária (nunca na pasta do usuário), só com a fonte."""
+    pasta = tmp_path / "assets"
+    pasta.mkdir()
+    if FONTE_TESTE.exists():
+        shutil.copy(FONTE_TESTE, pasta / recursos.FONTE)
+    monkeypatch.setenv("CORTES_ASSETS", str(pasta))
+    return pasta
+
+
+@pytest.fixture(scope="module")
+def trecho(tmp_path_factory):
+    arq = tmp_path_factory.mktemp("video") / "trecho.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=1920x1080:duration=8:rate=30",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=8", "-c:v", "libx264", "-preset", "ultrafast",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(arq)], check=True)
+    return arq
+
+
+def _momento(gancho="UAU QUE JOGADA", titulo="Ele não acreditou"):
+    return Momento(n=1, ini=10.0, fim=15.0, nota=80, motivo="", titulo=titulo, gancho=gancho, post="p", hashtags=[])
+
+
+def _blocos():
+    pal = [Palavra("ELE", 0.2, 0.5), Palavra("NÃO", 0.5, 0.9), Palavra("ACREDITOU", 0.9, 1.6)]
+    return [Bloco("ELE NÃO ACREDITOU", 0.2, 2.0, pal), Bloco("isso foi\nmuito doido", 2.5, 4.5, None)]
+
+
+def _probe(arq):
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(arq)],
+                       capture_output=True, text=True, check=True)
+    return json.loads(r.stdout)
+
+
+def _rms_db(arq, inicio=None, duracao=None):
+    x = mt.audio(arq, inicio, duracao).astype(np.float64)
+    return 20 * math.log10(np.sqrt(np.mean(x ** 2)) + 1e-9)
+
+
+def _montar(trecho, tmp_path, momento, layout_="centro"):
+    pls = layout.planos(trecho, 1.0, 5.0, layout_, None)
+    saida, folha = tmp_path / "corte.mp4", tmp_path / "corte-conferir.jpg"
+    mt.montar(trecho, 1.0, 5.0, pls, _blocos(), momento, textos.Estilo(), saida, folha)
+    return saida, folha
+
+
+# ---------- saída ----------
+
+def test_saida_vertical(trecho, tmp_path):
+    saida, folha = _montar(trecho, tmp_path, _momento())
+    d = _probe(saida)
+    video = [s for s in d["streams"] if s["codec_type"] == "video"]
+    audio = [s for s in d["streams"] if s["codec_type"] == "audio"]
+    assert (video[0]["width"], video[0]["height"]) == (1080, 1920)
+    assert video[0]["codec_name"] == "h264"
+    assert abs(float(d["format"]["duration"]) - 5.0) <= 0.15
+    assert len(audio) == 1 and audio[0]["codec_name"] == "aac"
+    with Image.open(folha) as im:
+        assert im.size == (6 * 360, 640)
+
+
+def test_audio_original(trecho, tmp_path):
+    saida, _ = _montar(trecho, tmp_path, _momento(gancho=""))
+    assert len([s for s in _probe(saida)["streams"] if s["codec_type"] == "audio"]) == 1
+    assert abs(_rms_db(saida) - _rms_db(trecho, 1.0, 5.0)) <= 1.5
+
+
+def test_layout_cheia_e_camera_montam(trecho, tmp_path):
+    for lay in ("cheia", "camera"):
+        pls = layout.planos(trecho, 1.0, 2.0, lay, (1500, 700, 400, 300) if lay == "camera" else None)
+        saida = tmp_path / f"{lay}.mp4"
+        mt.montar(trecho, 1.0, 2.0, pls, [], _momento(), textos.Estilo(), saida, tmp_path / f"{lay}.jpg")
+        v = [s for s in _probe(saida)["streams"] if s["codec_type"] == "video"][0]
+        assert (v["width"], v["height"]) == (1080, 1920)
+
+
+def test_codificador_prefere_videotoolbox(monkeypatch):
+    mt.codificador.cache_clear()
+    monkeypatch.setattr(mt, "_encoders", lambda: " V....D h264_videotoolbox  VideoToolbox\n V....D libx264 x")
+    assert mt.codificador()[:2] == ["-c:v", "h264_videotoolbox"]
+    mt.codificador.cache_clear()
+    monkeypatch.setattr(mt, "_encoders", lambda: " V....D libx264 x")
+    assert mt.codificador()[:4] == ["-c:v", "libx264", "-preset", "veryfast"]
+    mt.codificador.cache_clear()
+
+
+# ---------- gancho e título ----------
+
+def test_gancho_depois_titulo():
+    assert mt.qual_texto(0.0, "UAU", "Título") == "gancho"
+    assert mt.qual_texto(2.99, "UAU", "Título") == "gancho"
+    assert mt.qual_texto(3.0, "UAU", "Título") == "titulo"
+
+
+def test_gancho_desligado_titulo_desde_zero():
+    assert mt.qual_texto(0.0, "", "Título") == "titulo"
+    assert mt.qual_texto(0.0, "", "") is None
+
+
+def test_escala_do_gancho():
+    assert mt.escala_do_gancho(0.0) == pytest.approx(0.8)
+    assert mt.escala_do_gancho(0.1) == pytest.approx(0.9)
+    assert mt.escala_do_gancho(0.2) == pytest.approx(1.0)
+    assert mt.escala_do_gancho(2.0) == pytest.approx(1.0)
+
+
+# ---------- textos ----------
+
+def _caixa_visivel(tela_rgba):
+    ys, xs = np.nonzero(tela_rgba[:, :, 3])
+    return xs.min(), ys.min(), xs.max() + 1, ys.max() + 1
+
+
+@pytest.mark.parametrize("altura", [0.68, 0.95])
+def test_area_segura(altura):
+    est = textos.Estilo(altura_legenda=altura)
+    longo = [Palavra("INACREDITAVELMENTE", 0, 1), Palavra("ESPETACULAR", 1, 2), Palavra("DEMAIS", 2, 3)]
+    for bloco, ativo in [(Bloco("INACREDITAVELMENTE ESPETACULAR DEMAIS", 0, 3, longo), 1),
+                         (Bloco("uma frase traduzida bem comprida\nque ocupa duas linhas inteiras", 0, 3, None), None)]:
+        img = textos.imagem_da_legenda(bloco, ativo, est)
+        tela = np.zeros((A, L, 4), np.uint8)
+        x0, y0 = textos.posicao_da_legenda(img, est)
+        tela[y0:y0 + img.shape[0], x0:x0 + img.shape[1]] = img
+        _, _, x_max, y_max = _caixa_visivel(tela)
+        assert y_max <= 0.88 * A
+        assert x_max <= 0.90 * L
+
+
+def test_area_segura_titulo_e_gancho():
+    est = textos.Estilo()
+    for img, (x0, y0) in [
+        (im := textos.imagem_do_titulo("Um título bem comprido que tem quarenta e cinco", est), textos.posicao_do_titulo(im, A - 100)),
+        (im2 := textos.imagem_do_gancho("ELE GRITOU TÃO ALTO QUE CAIU DA CADEIRA", est), textos.posicao_do_gancho(im2)),
+    ]:
+        assert x0 >= 0 and y0 >= 0
+        assert x0 + img.shape[1] <= 0.90 * L
+        assert y0 + img.shape[0] <= 0.88 * A
+
+
+def test_legenda_destaca_palavra_ativa():
+    est = textos.Estilo()
+    b = _blocos()[0]
+    a0 = textos.imagem_da_legenda(b, 0, est)
+    a2 = textos.imagem_da_legenda(b, 2, est)
+    assert a0.shape == a2.shape and not np.array_equal(a0, a2)
+    amarelo = np.all(a0[:, :, :3] == (255, 214, 10), axis=2)
+    assert amarelo.any()
+
+
+def test_emoji_sem_fonte(monkeypatch, tmp_path):
+    monkeypatch.setattr(textos, "FONTE_EMOJI", tmp_path / "nao-existe.ttc")
+    assert textos.texto_visivel("UAU 😳") == "UAU"
+    est = textos.Estilo()
+    img = textos.imagem_do_gancho("UAU 😳", est)
+    assert np.array_equal(img, textos.imagem_do_gancho("UAU", est))
+
+
+def test_maiusculas_desligadas():
+    est = textos.Estilo(maiusculas=False)
+    assert not np.array_equal(textos.imagem_do_titulo("Oi", est), textos.imagem_do_titulo("OI", est))
+
+
+def test_estilo_json(tmp_path):
+    arq = tmp_path / "estilo.json"
+    arq.write_text(json.dumps({"cor_destaque": "#00FF00", "tamanho_legenda": 80, "maiusculas": False,
+                               "desconhecida": 1, "altura_legenda": "alto"}), encoding="utf-8")
+    e = textos.carregar_estilo(arq)
+    assert e == textos.Estilo(cor_destaque="#00FF00", tamanho_legenda=80, maiusculas=False)
+    assert textos.carregar_estilo(tmp_path / "nao-tem.json") == textos.Estilo()
+
+
+# ---------- layout ----------
+
+def test_layout_forcado(trecho):
+    pls = layout.planos(trecho, 1.0, 5.0, "centro", None)
+    assert len(pls) == 1 and pls[0].modo == "centro" and pls[0].de == 0.0
+
+
+def test_camera_informada(trecho):
+    pls = layout.planos(trecho, 1.0, 5.0, "auto", (1500, 700, 400, 300))
+    assert len(pls) == 1 and pls[0].modo == "camera" and pls[0].camera == (1500, 700, 400, 300)
+
+
+def test_auto_sem_modelo_vira_centro(trecho):
+    assert not (recursos.pasta_de_recursos() / recursos.MODELO_ROSTO).exists()
+    pls = layout.planos(trecho, 1.0, 5.0, "auto", None)
+    assert [p.modo for p in pls] == ["centro"]
+
+
+def test_rostos_com_modelo():
+    modelo = recursos.pasta_padrao() / recursos.MODELO_ROSTO
+    if not modelo.exists():
+        pytest.skip("modelo de rosto (YuNet) ausente neste computador")
+    assert layout.Rostos(modelo).yunet is not None
+
+
+@pytest.mark.parametrize("pl", [layout.Plano(0, 0, "camera", (1500, 700, 400, 300), None),
+                                layout.Plano(0, 0, "cheia", None, (900, 300, 200, 240)),
+                                layout.Plano(0, 0, "centro", None, None)])
+def test_recortes_cabem_na_tela(pl):
+    rc = layout.recortes(pl, 1920, 1080)
+    for chave in ("topo", "jogo"):
+        if chave in rc:
+            sx, sy, sw, sh, dx, dy, dw, dh = rc[chave]
+            assert 0 <= sx and sx + sw <= 1920 and 0 <= sy and sy + sh <= 1080
+            assert 0 <= dx and dx + dw <= L and 0 <= dy and dy + dh <= A
+
+
+# ---------- alinhamento ----------
+
+def _wav(arq, x):
+    with wave.open(str(arq), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(x.astype(np.int16).tobytes())
+
+
+def test_achar_t0_pelo_audio(tmp_path):
+    rng = np.random.default_rng(1)
+    env = np.repeat(rng.uniform(0.05, 1.0, 6000), 160)  # volume que muda a cada 10 ms, 60 s
+    live = rng.normal(0, 6000, len(env)) * env
+    _wav(tmp_path / "live.wav", live)
+    ini, comeco = 30.0, 27.3  # o trecho começou 2,7 s antes do momento (corte no keyframe)
+    _wav(tmp_path / "trecho.wav", live[int(comeco * 16000):int((ini + 12) * 16000)])
+    assert mt.achar_t0(tmp_path / "trecho.wav", tmp_path / "live.wav", ini) == pytest.approx(2.7, abs=0.02)
+
+
+def test_achar_t0_sem_casar_usa_margem(tmp_path):
+    rng = np.random.default_rng(2)
+    _wav(tmp_path / "live.wav", rng.normal(0, 6000, 16000 * 60))
+    _wav(tmp_path / "trecho.wav", np.zeros(16000 * 12))
+    assert mt.achar_t0(tmp_path / "trecho.wav", tmp_path / "live.wav", 30.0) == 2.0
+    assert mt.achar_t0(tmp_path / "trecho.wav", tmp_path / "live.wav", 1.0) == 1.0
+
+
+# ---------- recursos ----------
+
+def test_recursos_pula_o_que_ja_existe(assets, monkeypatch):
+    (assets / recursos.MODELO_ROSTO).write_bytes(b"x")
+    monkeypatch.setattr(recursos, "_baixar", lambda urls, destino: pytest.fail("não devia baixar"))
+    assert recursos.garantir_recursos() == assets
+
+
+def test_recursos_falha_no_modelo_nao_quebra(assets, monkeypatch):
+    (assets / recursos.FONTE).unlink(missing_ok=True)
+    pedidos = []
+
+    def falso(urls, destino):
+        pedidos.append(destino.name)
+        if destino.name == recursos.FONTE:
+            destino.write_bytes(b"fonte")
+            return True
+        return False
+
+    monkeypatch.setattr(recursos, "_baixar", falso)
+    assert recursos.garantir_recursos() == assets
+    assert sorted(pedidos) == sorted([recursos.FONTE, recursos.MODELO_ROSTO])
+    assert (assets / recursos.FONTE).exists() and not (assets / recursos.MODELO_ROSTO).exists()
+
+
+def test_pasta_padrao(monkeypatch):
+    monkeypatch.delenv("CORTES_ASSETS")
+    assert recursos.pasta_de_recursos() == Path.home() / ".cortes-virais" / "assets"
