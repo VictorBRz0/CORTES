@@ -6,6 +6,8 @@ Uma ferramenta que roda no seu Mac. Você cola o link de uma live (ou de um víd
 
 ## Instalar (só na primeira vez)
 
+Recomendado: **macOS 13 (Ventura) ou mais novo**. Funciona em Mac Intel e Apple Silicon.
+
 1. Baixe o projeto no GitHub (botão verde **Code → Download ZIP**) e abra o ZIP para descompactar. Guarde a pasta onde preferir.
 2. Dê **duplo clique** em `instalar.command`.
    - O Mac pode bloquear o primeiro clique com a mensagem "desenvolvedor não identificado". Sem problema: clique com o **botão direito** no arquivo, escolha **Abrir** e confirme em **Abrir**.
@@ -56,5 +58,7 @@ Cada serviço cobra pelo que você usa, direto na sua conta. Não há assinatura
 - **Falta a chave / chave inválida:** abra `~/.cortes-virais/config.toml` (ou rode `Abrir Cortes Virais.command`, que abre o arquivo) e confira se as duas chaves estão entre aspas, sem espaços sobrando.
 - **A página não abre sozinha:** com a janela preta aberta, entre em `http://127.0.0.1:8765` no navegador.
 - **Vídeo não baixa:** pode ser live restrita (veja a dica do login) ou link errado. Tente de novo mais tarde.
+- **Mac com macOS mais antigo que o 13:** o instalador avisa e pergunta se quer continuar. Nessas versões o Homebrew pode ter que compilar programas (ffmpeg, opencv) no seu Mac, o que pode levar horas ou falhar. Se possível, atualize o macOS em **Ajustes do Sistema → Geral → Atualização de Software** antes de instalar. Se o seu Mac não recebe mais atualização, pode tentar continuar mesmo assim, deixando o Mac ligado na tomada; se falhar, dê duplo clique em `instalar.command` de novo (ele continua de onde parou).
+- **O YouTube não baixa e a mensagem fala em "JS runtime" ou "deno":** dê duplo clique em `instalar.command` de novo; ele instala o `deno`, que o YouTube passou a exigir.
 - **Moveu ou atualizou a pasta do projeto:** dê duplo clique em `instalar.command` de novo. É rápido e não apaga suas chaves.
 - **Nada ajudou:** tire uma foto da janela preta e da mensagem na página e mande para quem te ajuda.

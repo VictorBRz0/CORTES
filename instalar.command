@@ -12,6 +12,23 @@ CONFIG="$CASA/config.toml"
 echo "=== Instalando o Cortes Virais ==="
 echo
 
+# 0. Versão do macOS: abaixo do 13 o Homebrew não tem pacotes prontos e precisa compilar
+VERSAO_MAC="$(sw_vers -productVersion 2>/dev/null || echo 0)"
+MAIOR_MAC="${VERSAO_MAC%%.*}"
+if [ "${MAIOR_MAC:-0}" -lt 13 ] 2>/dev/null; then
+  echo "Atenção: este Mac está com o macOS $VERSAO_MAC. O recomendado é o macOS 13 (Ventura) ou mais novo."
+  echo "Em versões mais antigas, o Homebrew e o opencv podem precisar ser compilados no seu Mac:"
+  echo "isso pode levar horas ou até falhar."
+  read -r -p "Quer continuar mesmo assim? (s/N) " RESPOSTA
+  case "$RESPOSTA" in
+    [sSyY]*) echo "Ok, continuando." ;;
+    *) trap - ERR
+       echo "Instalação cancelada. Veja no LEIA-ME.md o que fazer em Macs mais antigos."
+       read -r -p "Aperte Enter para fechar." _
+       exit 0 ;;
+  esac
+fi
+
 # 1. Homebrew (gerenciador de programas do Mac; funciona em Mac Intel e Apple Silicon)
 if ! command -v brew >/dev/null 2>&1; then
   for b in /opt/homebrew/bin/brew /usr/local/bin/brew; do
@@ -31,9 +48,9 @@ else
 fi
 eval "$(brew shellenv)"
 
-# 2. ffmpeg e Python 3.12
-echo "[2/5] Instalando ffmpeg e Python 3.12 (se já estiverem instalados, é rápido)…"
-brew install ffmpeg python@3.12
+# 2. ffmpeg, deno (o YouTube exige um motor de JavaScript para baixar) e Python 3.12
+echo "[2/5] Instalando ffmpeg, deno e Python 3.12 (se já estiverem instalados, é rápido)…"
+brew install ffmpeg deno python@3.12
 PYTHON="$(brew --prefix python@3.12)/bin/python3.12"
 [ -x "$PYTHON" ] || { echo "Não achei o Python 3.12 em $PYTHON"; false; }
 

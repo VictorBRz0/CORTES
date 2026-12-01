@@ -28,4 +28,8 @@ fi
 source "$VENV/bin/activate"
 # Garante que o ffmpeg do Homebrew seja encontrado (Mac Intel: /usr/local; Apple Silicon: /opt/homebrew)
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+# Daqui em diante, parar com Ctrl+C ou fechar a janela é o jeito normal de sair: não é erro.
+trap - ERR
+set +e
+trap 'echo; echo "Cortes Virais encerrado."' EXIT
 python -m cortes
