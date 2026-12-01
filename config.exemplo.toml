@@ -1,0 +1,22 @@
+# Configuração do Cortes Virais
+# Cole suas chaves entre as aspas, salve (Cmd+S) e feche este arquivo.
+# Linhas que começam com # são só comentários.
+
+# Chave do Groq (transcrição do áudio). Pegue em console.groq.com/keys
+groq_key = "COLE_AQUI_A_CHAVE_DO_GROQ"
+
+# Chave da Anthropic (Claude escolhe os momentos e escreve os posts).
+# Pegue em console.anthropic.com (Settings → API Keys)
+anthropic_key = "COLE_AQUI_A_CHAVE_DA_ANTHROPIC"
+
+# --- Opcional: só mexa se souber o que está fazendo ---
+
+# Modelo do Claude.
+# modelo = "claude-sonnet-5-5"
+
+# Quem transcreve: "groq" (padrão, mais barato) ou "openai" (precisa de openai_key).
+# transcritor = "groq"
+# openai_key = ""
+
+# Pasta onde os cortes são salvos (padrão: CortesVirais, dentro da sua pasta pessoal).
+# pasta_saida = "~/CortesVirais"

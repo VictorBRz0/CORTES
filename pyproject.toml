@@ -26,6 +26,7 @@ include = ["cortes*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["real: usa serviços reais (internet e chaves); roda só com CORTES_TESTE_REAL=1"]
 
 [tool.setuptools.package-data]
 cortes = ["prompts/*.md", "web/static/*"]
