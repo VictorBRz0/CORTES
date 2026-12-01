@@ -314,10 +314,11 @@ def _chamar(cliente, **kw):
         raise ErroEscolha("Erro inesperado ao falar com a Anthropic.") from None
 
 
-def _pedir_ferramenta(cliente, cfg: Config, sistema: list[dict], texto: str, ferramenta: str) -> dict | None:
+def _pedir_ferramenta(cliente, cfg: Config, sistema: list[dict], texto: str, ferramenta: str,
+                      ferramentas: list[dict] | None = None) -> dict | None:
     """Uma pergunta à IA; devolve a entrada da ferramenta pedida (ou None). Tenta 2 vezes."""
     for _ in range(2):
-        r = _chamar(cliente, model=cfg.modelo, max_tokens=16000, system=sistema, tools=FERRAMENTAS,
+        r = _chamar(cliente, model=cfg.modelo, max_tokens=16000, system=sistema, tools=ferramentas or FERRAMENTAS,
                     tool_choice={"type": "auto"}, messages=[{"role": "user", "content": texto}])
         if r.stop_reason == "refusal":
             return None
