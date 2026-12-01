@@ -4,7 +4,9 @@ Pasta do trabalho: `cfg.pasta_saida / <id do vídeo>`. O id do vídeo só é con
 então o trabalho começa numa pasta provisória (`pasta_saida/_novos/<id do trabalho>`), que é apagada assim que a
 pasta definitiva é conhecida; daí em diante `tr.pasta` aponta para a pasta do vídeo e `trabalho.json` fica lá.
 Um segundo trabalho do mesmo vídeo cai na mesma pasta e reaproveita o que já foi feito (áudio, transcrição,
-escolha com os mesmos parâmetros, cortes já renderizados).
+escolha com os mesmos parâmetros, cortes já renderizados). Se a escolha é refeita, os cortes entregues vão para
+cortes/anteriores-<data>/ e o cache de trechos/legendas é limpo. Cada trechos/NN.mp4 tem ao lado trechos/NN.json
+com a faixa da live que ele cobre; um trecho que não cobre o momento é baixado de novo.
 """
 from __future__ import annotations
 
@@ -14,14 +16,17 @@ import logging
 import os
 import re
 import shutil
+import time
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Callable, Literal
 
+import cv2
+
 from cortes.baixar import ErroDownload, baixar_audio, baixar_chat, baixar_info, baixar_trecho
 from cortes.baixar import MARGEM
 from cortes.config import Config, ErroConfig
-from cortes.escolher import ErroEscolha, escolher
+from cortes.escolher import ErroEscolha, escolher, validar_textos
 from cortes.janelas import montar_janelas
 from cortes.legendas import Bloco, ErroTraducao, blocos_do_corte
 from cortes.post import link_com_tempo, texto_do_post
@@ -130,14 +135,52 @@ def _proxima_versao(cortes: Path, n: int) -> int:
 
 # ---------------------------------------------------------------- render de um corte
 
+def _trecho(m: Momento, pasta: Path, info: dict, cookies: str | None) -> tuple[Path, list[float]]:
+    """trechos/NN.mp4 cobrindo [m.ini, m.fim], e a faixa da live que ele cobre (gravada em trechos/NN.json).
+    Um arquivo que não cobre o momento (ou sem faixa conhecida) é apagado e baixado de novo."""
+    arq = pasta / "trechos" / ("%02d.mp4" % m.n)
+    meta = pasta / "trechos" / ("%02d.json" % m.n)
+    try:
+        faixa = [float(x) for x in _ler_json(meta)]
+    except (OSError, ValueError, TypeError):
+        faixa = None
+    if faixa is None or len(faixa) != 2 or not faixa[0] <= m.ini < m.fim <= faixa[1]:
+        arq.unlink(missing_ok=True)
+        faixa = None
+    trecho = baixar_trecho(info, pasta, m.n, m.ini, m.fim, cookies)
+    if faixa is None:
+        faixa = _trecho_baixado(m)
+        _escrever_json(meta, faixa)
+    return trecho, faixa
+
+
+def _salvar_quadro(trecho: Path, t: float, destino: Path) -> None:
+    """Um quadro inteiro do vídeo original no segundo `t` do trecho (para a página marcar a câmera)."""
+    cap = cv2.VideoCapture(str(trecho))
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        k = int(t * fps)
+        if total > 0:
+            k = min(k, total - 1)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, k))
+        ok, quadro = cap.read()
+    finally:
+        cap.release()
+    if not ok or quadro is None or not cv2.imwrite(str(destino), quadro, [cv2.IMWRITE_JPEG_QUALITY, 90]):
+        log.warning("Não consegui tirar o quadro de %s", Path(trecho).name)
+
+
 def _renderizar(m: Momento, base: str, pasta: Path, info: dict, audio: Path, blocos: list[Bloco],
-                cookies: str | None) -> Path:
-    """Baixa (ou reaproveita) o trecho e grava cortes/<base>.mp4, o -conferir.jpg e o .txt."""
+                cookies: str | None) -> tuple[Path, list[float]]:
+    """Baixa (ou reaproveita) o trecho e grava cortes/<base>.mp4, o -conferir.jpg, o .txt e
+    trechos/NN-quadro.jpg. Devolve (mp4, faixa da live coberta pelo trecho)."""
     cortes = pasta / "cortes"
     cortes.mkdir(parents=True, exist_ok=True)
-    trecho = baixar_trecho(info, pasta, m.n, m.ini, m.fim, cookies)
+    trecho, faixa = _trecho(m, pasta, info, cookies)
     dur = m.fim - m.ini
-    t0 = achar_t0(trecho, audio, m.ini)
+    t0 = achar_t0(trecho, audio, m.ini, margem=max(0.0, m.ini - faixa[0]))
+    _salvar_quadro(trecho, t0 + dur / 2, pasta / "trechos" / ("%02d-quadro.jpg" % m.n))
     pls = planos(trecho, t0, dur, m.layout, m.camera)
     estilo = carregar_estilo(pasta / "estilo.json")
     saida = cortes / (base + ".mp4")
@@ -148,7 +191,7 @@ def _renderizar(m: Momento, base: str, pasta: Path, info: dict, audio: Path, blo
     finally:
         parcial.unlink(missing_ok=True)
     _escrever_txt(m, base, cortes, info)
-    return saida
+    return saida, faixa
 
 
 def _escrever_txt(m: Momento, base: str, cortes: Path, info: dict) -> None:
@@ -186,7 +229,10 @@ def rodar(tr: Trabalho, cfg: Config, avisar: Callable[[Trabalho], None]) -> None
             tr.salvar()
         except OSError:
             log.warning("Não consegui salvar trabalho.json em %s", tr.pasta)
-        avisar(tr)
+        try:
+            avisar(tr)
+        except Exception:  # noqa: BLE001 — quem escuta não pode derrubar o trabalho
+            log.exception("Falha ao avisar o andamento do trabalho %s", tr.id)
 
     try:
         _etapas(tr, cfg, marcar)
@@ -261,7 +307,26 @@ def _escolha(tr: Trabalho, cfg: Config, pasta: Path, t: Transcricao, info: dict,
     janelas = montar_janelas(t, picos)
     mantidos, quase = escolher(janelas, t, info, cfg, tr.lingua_saida, tr.quantos)
     (pasta / "escolha.json").unlink(missing_ok=True)  # só vale depois que momentos.json for gravado
+    _arquivar_escolha_anterior(pasta)
     return mantidos, quase, {}
+
+
+def _arquivar_escolha_anterior(pasta: Path) -> None:
+    """Escolha nova: os números NN passam a ser outros momentos. Os cortes entregues vão para
+    cortes/anteriores-<data>/ (nada é apagado nem sobrescrito); trechos e legendas, que são só cache, saem."""
+    cortes = pasta / "cortes"
+    antigos = [a for a in cortes.iterdir() if a.is_file()] if cortes.is_dir() else []
+    if antigos:
+        destino = cortes / ("anteriores-" + time.strftime("%Y%m%d-%H%M%S"))
+        k = 2
+        while destino.exists():
+            destino = destino.with_name(destino.name.split("~")[0] + "~%d" % k)
+            k += 1
+        destino.mkdir(parents=True)
+        for a in antigos:
+            os.replace(a, destino / a.name)
+    for cache in ("trechos", "legendas"):
+        shutil.rmtree(pasta / cache, ignore_errors=True)
 
 
 def _cortar_todos(tr: Trabalho, cfg: Config, pasta: Path, t: Transcricao, info: dict, audio: Path,
@@ -292,7 +357,7 @@ def _cortar_todos(tr: Trabalho, cfg: Config, pasta: Path, t: Transcricao, info: 
             else:
                 blocos = blocos_do_corte(m, t, tr.lingua_saida, cfg, estilo.palavras_por_bloco)
                 _salvar_blocos(pasta / "legendas" / ("%02d.json" % m.n), blocos)
-                pronto = _renderizar(m, base, pasta, info, audio, blocos, tr.cookies)
+                pronto, entrada["trecho"] = _renderizar(m, base, pasta, info, audio, blocos, tr.cookies)
             entrada["arquivo"] = pronto.relative_to(pasta).as_posix()
         except Exception as e:  # noqa: BLE001 — um corte que falha não derruba os outros
             entrada["erro"] = _mensagem_de(e)
@@ -325,10 +390,6 @@ def regerar(tr: Trabalho, n: int, mudancas: dict, cfg: Config) -> Path:
     audio = baixar_audio(info, pasta, tr.cookies)
     t = transcrever(audio, pasta, cfg)  # vem do cache
     mudou_tempo = (m.ini, m.fim) != (antes.ini, antes.fim)
-    trecho = entrada.get("trecho") or _trecho_baixado(antes)
-    if m.ini < trecho[0] or m.fim > trecho[1]:  # saiu do trecho baixado: baixa de novo
-        (pasta / "trechos" / ("%02d.mp4" % n)).unlink(missing_ok=True)
-        trecho = _trecho_baixado(m)
     caminho_blocos = pasta / "legendas" / ("%02d.json" % n)
     blocos = None if mudou_tempo else _ler_blocos(caminho_blocos)
     if blocos is None:
@@ -341,7 +402,7 @@ def regerar(tr: Trabalho, n: int, mudancas: dict, cfg: Config) -> Path:
     cortes.mkdir(parents=True, exist_ok=True)
     versao = _proxima_versao(cortes, n)
     base = _base(n, m.titulo) + ("-v%d" % versao if versao > 1 else "")
-    saida = _renderizar(m, base, pasta, info, audio, blocos, tr.cookies)
+    saida, trecho = _renderizar(m, base, pasta, info, audio, blocos, tr.cookies)  # baixa de novo se precisar
 
     entrada.clear()
     entrada.update(dict(asdict(m), arquivo=saida.relative_to(pasta).as_posix(), erro=None, trecho=trecho))
@@ -381,4 +442,9 @@ def _aplicar(m: Momento, mudancas: dict) -> Momento:
     if not DUR_MIN <= round(fim - ini, 3) <= DUR_MAX:
         raise ValueError("O corte precisa ter entre 15 e 60 segundos (ficaria com %.0f s)." % (fim - ini))
     troca["ini"], troca["fim"] = round(ini, 3), round(fim, 3)
-    return dataclasses.replace(m, **troca)
+    novo = dataclasses.replace(m, **troca)
+    editados = tuple("o " + {"titulo": "título"}.get(c, c) for c in ("gancho", "titulo", "post") if c in mudancas)
+    problemas = [p for p in validar_textos(novo) if p.startswith(editados)] if editados else []
+    if problemas:
+        raise ValueError("Não dá para regerar: " + "; ".join(problemas) + ".")
+    return novo

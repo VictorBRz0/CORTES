@@ -269,3 +269,10 @@ def test_uma_janela_falha_as_outras_valem(caplog):
                               janelas=["# Janela 1\n", "# Janela 2\n"])
     assert [m.nota for m in mant] == [80]
     assert "1 de 2 janelas" in caplog.text
+
+
+def test_prompt_usa_canal_e_titulo_de_baixar_info():
+    """baixar_info devolve "canal" e "titulo" (não "uploader"/"title")."""
+    texto = e.montar_prompt({"canal": "Casimiro", "titulo": "LIVE DO CAZÉ"}, "pt", "pt")
+    assert "Casimiro" in texto and "LIVE DO CAZÉ" in texto
+    assert "desconhecido" not in texto

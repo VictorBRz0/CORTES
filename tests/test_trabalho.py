@@ -1,5 +1,8 @@
 import json
+import subprocess
 from pathlib import Path
+
+import cv2
 
 import pytest
 
@@ -24,10 +27,19 @@ def cfg(tmp_path):
     return Config(groq_key="g", openai_key=None, anthropic_key="a", pasta_saida=tmp_path / "saida")
 
 
+@pytest.fixture(scope="module")
+def video(tmp_path_factory):
+    """Um vídeo de verdade (3 s, 320x180) para o trecho falso, para o quadro poder ser lido."""
+    arq = tmp_path_factory.mktemp("video") / "v.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x180:duration=3:rate=10",
+                    "-pix_fmt", "yuv420p", str(arq)], check=True)
+    return arq.read_bytes()
+
+
 @pytest.fixture
-def etapas(monkeypatch):
+def etapas(monkeypatch, video):
     """Troca todas as etapas do pipeline por versões falsas e registra as chamadas."""
-    chamadas = {"montar": [], "trecho": [], "blocos": 0, "recursos": 0}
+    chamadas = {"montar": [], "trecho": [], "blocos": 0, "recursos": 0, "margem": []}
     escolha = {"r": ([_momento(1, 100.0, "X"), _momento(2, 300.0, "Ótimo / demais!")],
                      [_momento(3, 500.0, "Quase")])}
 
@@ -50,7 +62,7 @@ def etapas(monkeypatch):
             return arq
         chamadas["trecho"].append((n, ini, fim))
         d.mkdir(parents=True, exist_ok=True)
-        arq.write_bytes(b"video")
+        arq.write_bytes(video)
         return arq
 
     def blocos_do_corte(m, t, lingua_saida, cfg, palavras_por_bloco=3, cliente=None):
@@ -76,7 +88,10 @@ def etapas(monkeypatch):
     monkeypatch.setattr(tb, "escolher", lambda *a, **k: escolha["r"])
     monkeypatch.setattr(tb, "garantir_recursos", recursos)
     monkeypatch.setattr(tb, "baixar_trecho", baixar_trecho)
-    monkeypatch.setattr(tb, "achar_t0", lambda trecho, audio, ini, margem=2.0: 2.0)
+    def achar_t0(trecho, audio, ini, margem=2.0):
+        chamadas["margem"].append(margem)
+        return 2.0
+    monkeypatch.setattr(tb, "achar_t0", achar_t0)
     monkeypatch.setattr(tb, "planos", lambda trecho, t0, dur, layout, camera: [])
     monkeypatch.setattr(tb, "blocos_do_corte", blocos_do_corte)
     monkeypatch.setattr(tb, "montar", montar)
@@ -247,3 +262,80 @@ def test_rodar_de_novo_depois_de_regerar(cfg, etapas):
     momentos = json.loads((tr2.pasta / "momentos.json").read_text(encoding="utf-8"))
     assert momentos[0]["titulo"] == "Novo título"
     assert momentos[0]["arquivo"] == "cortes/01-novo-titulo-v2.mp4"
+
+
+def test_escolha_nova_nao_reaproveita_trecho_nem_corte(cfg, etapas):
+    tr, _ = _rodar(cfg)
+    antigo = (tr.pasta / "cortes" / "01-x.mp4").read_bytes()
+    # escolha refeita (outros parâmetros): o corte 1 tem o mesmo número e título, mas é outro momento
+    etapas["escolha"]["r"] = ([_momento(1, 700.0, "X")], [])
+    tr2, _ = _rodar(cfg, quantos=1, gancho=False)
+    assert tr2.estado == "pronto"
+    assert etapas["trecho"][-1] == (1, 700.0, 730.0)
+    m, _, _, _ = etapas["montar"][-1]
+    assert m.ini == 700.0 and m.gancho == ""
+    assert len(etapas["montar"]) == 3
+    cortes = tr2.pasta / "cortes"
+    arquivados = list(cortes.glob("anteriores-*/01-x.mp4"))
+    assert len(arquivados) == 1 and arquivados[0].read_bytes() == antigo
+    assert list(cortes.glob("anteriores-*/02-otimo-demais.txt"))
+    assert not (cortes / "02-otimo-demais.mp4").exists()
+    assert json.loads((tr2.pasta / "trechos" / "01.json").read_text()) == [698.0, 732.0]
+    momentos = json.loads((tr2.pasta / "momentos.json").read_text(encoding="utf-8"))
+    assert [(e["n"], e["ini"], e["trecho"]) for e in momentos] == [(1, 700.0, [698.0, 732.0])]
+
+
+def test_quadro_do_trecho(cfg, etapas):
+    tr, _ = _rodar(cfg)
+    for n in (1, 2):
+        img = cv2.imread(str(tr.pasta / "trechos" / ("%02d-quadro.jpg" % n)))
+        assert img is not None and img.shape[:2] == (180, 320)
+    (tr.pasta / "trechos" / "01-quadro.jpg").unlink()
+    tb.regerar(tr, 1, {"titulo": "X"}, cfg)
+    assert (tr.pasta / "trechos" / "01-quadro.jpg").exists()
+
+
+def test_trecho_sem_faixa_conhecida_baixa_de_novo(cfg, etapas):
+    tr, _ = _rodar(cfg)
+    (tr.pasta / "trechos" / "01.json").unlink()
+    tb.regerar(tr, 1, {"titulo": "X"}, cfg)
+    assert etapas["trecho"][-1] == (1, 100.0, 130.0) and len(etapas["trecho"]) == 3
+    momentos = json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8"))
+    assert momentos[0]["trecho"] == [98.0, 132.0]
+
+
+def test_regerar_atualiza_faixa_baixada(cfg, etapas):
+    tr, _ = _rodar(cfg)
+    tb.regerar(tr, 1, {"ini_delta": -5.0}, cfg)
+    momentos = json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8"))
+    assert momentos[0]["trecho"] == [93.0, 132.0]
+    assert json.loads((tr.pasta / "trechos" / "01.json").read_text()) == [93.0, 132.0]
+
+
+def test_margem_exata_no_regerar(cfg, etapas):
+    tr, _ = _rodar(cfg)
+    assert etapas["margem"] == [2.0, 2.0]
+    tb.regerar(tr, 1, {"ini_delta": -1.5}, cfg)  # trecho baixado começa em 98; o corte em 98,5
+    assert etapas["margem"][-1] == pytest.approx(0.5)
+
+
+def test_avisar_que_falha_nao_derruba(cfg, etapas):
+    tr = tb.Trabalho(id="t1", link="https://www.youtube.com/watch?v=abc123")
+
+    def avisar(t):
+        raise RuntimeError("página fechou")
+    tb.rodar(tr, cfg, avisar)
+    assert tr.estado == "pronto"
+
+
+def test_regerar_limites_de_texto(cfg, etapas):
+    tr, _ = _rodar(cfg)
+    with pytest.raises(ValueError, match="gancho tem 8 palavras"):
+        tb.regerar(tr, 1, {"gancho": "um dois tres quatro cinco seis sete oito"}, cfg)
+    with pytest.raises(ValueError, match="gancho tem 2 emojis"):
+        tb.regerar(tr, 1, {"gancho": "OLHA ISSO 😱 🔥"}, cfg)
+    with pytest.raises(ValueError, match="título tem 46 caracteres"):
+        tb.regerar(tr, 1, {"titulo": "a" * 46}, cfg)
+    with pytest.raises(ValueError, match="post tem 301 caracteres"):
+        tb.regerar(tr, 1, {"post": "b" * 301}, cfg)
+    assert len(etapas["montar"]) == 2

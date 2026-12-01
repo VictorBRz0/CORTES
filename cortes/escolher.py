@@ -105,10 +105,10 @@ def _nome_lingua(codigo: str) -> str:
 
 
 def montar_prompt(info: dict, lingua_origem: str, lingua_saida: str) -> str:
-    canal = info.get("uploader") or info.get("channel") or "desconhecido"
+    canal = info.get("canal") or info.get("uploader") or info.get("channel") or "desconhecido"
     trocas = {
         "{{CANAL}}": str(canal),
-        "{{TITULO_VIDEO}}": str(info.get("title") or "desconhecido"),
+        "{{TITULO_VIDEO}}": str(info.get("titulo") or info.get("title") or "desconhecido"),
         "{{LINGUA_ORIGEM}}": _nome_lingua(lingua_origem),
         "{{LINGUA_SAIDA}}": _nome_lingua(lingua_saida),
     }
@@ -419,7 +419,7 @@ def escolher(janelas: list[str], t: Transcricao, info: dict, cfg: Config, lingua
         if not any(_sobrepoe(m, o) for o, _ in escolhidos):
             escolhidos.append((m, mudou))
 
-    canal = str(info.get("uploader") or info.get("channel") or "")
+    canal = str(info.get("canal") or info.get("uploader") or info.get("channel") or "")
     finais = []
     for i, (m, mudou) in enumerate(escolhidos, start=1):
         problemas = validar_textos(m)
