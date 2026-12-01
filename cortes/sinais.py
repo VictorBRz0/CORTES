@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -20,21 +21,31 @@ def _audio_em_blocos(arquivo: Path, bloco: int = TAXA * 60):
         raise RuntimeError("ffmpeg não encontrado. Instale o ffmpeg e tente de novo.")
     cmd = [ffmpeg, "-v", "error", "-nostdin", "-i", str(arquivo),
            "-vn", "-ac", "1", "-ar", str(TAXA), "-f", "s16le", "-"]
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    try:
-        sobra = b""
-        while True:
-            dado = p.stdout.read(bloco * 2)
-            if not dado:
-                break
-            dado = sobra + dado
-            n = len(dado) // 2 * 2
-            sobra = dado[n:]
-            if n:
-                yield np.frombuffer(dado[:n], dtype=np.int16)
-    finally:
-        p.stdout.close()
-        p.wait()
+    with tempfile.TemporaryFile() as erro:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=erro)
+        terminou = False
+        try:
+            sobra = b""
+            while True:
+                dado = p.stdout.read(bloco * 2)
+                if not dado:
+                    break
+                dado = sobra + dado
+                n = len(dado) // 2 * 2
+                sobra = dado[n:]
+                if n:
+                    yield np.frombuffer(dado[:n], dtype=np.int16)
+            terminou = True
+        finally:
+            p.stdout.close()
+            if not terminou:
+                p.kill()  # fechado antes do fim: não é erro do ffmpeg
+            p.wait()
+        if terminou and p.returncode != 0:
+            erro.seek(0, 2)
+            erro.seek(max(0, erro.tell() - 1500))
+            cauda = erro.read().decode("utf-8", errors="replace").strip()
+            raise RuntimeError("Não consegui ler o áudio: " + cauda)
 
 
 def volume_por_segundo(arquivo: Path) -> list[float]:
@@ -96,7 +107,9 @@ def picos_de_chat(tempos: list[float]) -> list[Pico]:
     `t` é o início da faixa de 10 s. Com menos de 200 mensagens devolve vazio (sem replay útil)."""
     if len(tempos) < MIN_MENSAGENS_CHAT:
         return []
-    marcas = np.array(sorted(tempos), dtype=float)
+    marcas = np.array(sorted(t for t in tempos if t >= 0), dtype=float)
+    if len(marcas) < MIN_MENSAGENS_CHAT:
+        return []
     ate = float(marcas.max())
     caixas = np.bincount((marcas // 10).astype(int), minlength=int(ate // 10) + 1).astype(float)
     normal = np.maximum(mediana_que_anda(caixas, 15), 1.0)
