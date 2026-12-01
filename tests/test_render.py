@@ -345,3 +345,27 @@ def test_recursos_falha_no_modelo_nao_quebra(assets, monkeypatch):
 def test_pasta_padrao(monkeypatch):
     monkeypatch.delenv("CORTES_ASSETS")
     assert recursos.pasta_de_recursos() == Path.home() / ".cortes-virais" / "assets"
+
+
+def test_estilo_cor_ou_tamanho_fora_do_limite_e_ignorado(tmp_path):
+    arq = tmp_path / "estilo.json"
+    arq.write_text(json.dumps({"cor_destaque": "amarelo", "tamanho_legenda": 900, "palavras_por_bloco": 2}),
+                   encoding="utf-8")
+    e = textos.carregar_estilo(arq)
+    assert (e.cor_destaque, e.tamanho_legenda, e.palavras_por_bloco) == ("#FFD60A", 92, 2)
+
+
+def test_estilo_por_cima_de_outro(tmp_path):
+    arq = tmp_path / "estilo.json"
+    arq.write_text(json.dumps({"tamanho_legenda": 120}), encoding="utf-8")
+    base = textos.Estilo(cor_destaque="#00FF00", maiusculas=False)
+    e = textos.carregar_estilo(arq, base)
+    assert (e.cor_destaque, e.tamanho_legenda, e.maiusculas) == ("#00FF00", 120, False)
+    assert textos.carregar_estilo(tmp_path / "nao-existe.json", base) == base
+
+
+def test_validar_estilo():
+    e = textos.validar_estilo({"cor_destaque": "#abcdef", "palavras_por_bloco": 4})
+    assert e.cor_destaque == "#ABCDEF" and e.palavras_por_bloco == 4
+    with pytest.raises(ValueError, match="Cor de destaque"):
+        textos.validar_estilo({"cor_destaque": "#abc"})

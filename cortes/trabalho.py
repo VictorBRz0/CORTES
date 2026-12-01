@@ -25,7 +25,7 @@ import cv2
 
 from cortes.baixar import ErroDownload, baixar_audio, baixar_chat, baixar_info, baixar_trecho
 from cortes.baixar import MARGEM
-from cortes.config import Config, ErroConfig
+from cortes.config import Config, ErroConfig, pasta_casa
 from cortes.escolher import ErroEscolha, escolher, validar_textos
 from cortes.janelas import montar_janelas
 from cortes.legendas import Bloco, ErroTraducao, blocos_do_corte
@@ -33,7 +33,7 @@ from cortes.post import link_com_tempo, texto_do_post
 from cortes.render.layout import planos
 from cortes.render.montar import achar_t0, montar
 from cortes.render.recursos import garantir_recursos
-from cortes.render.textos import carregar_estilo
+from cortes.render.textos import Estilo, carregar_estilo
 from cortes.sinais import picos_de_chat, picos_de_volume
 from cortes.tipos import Momento, Palavra, Transcricao, nome_de_arquivo
 from cortes.transcrever import ErroTranscricao, transcrever
@@ -118,6 +118,11 @@ def _pasta_do_video(cfg: Config, info: dict, tr: Trabalho) -> Path:
     return Path(cfg.pasta_saida) / (nome or tr.id)
 
 
+def estilo_do_video(pasta: Path) -> Estilo:
+    """O estilo global da página (<casa>/estilo.json), com o estilo.json do vídeo (se houver) por cima."""
+    return carregar_estilo(Path(pasta) / "estilo.json", carregar_estilo(pasta_casa() / "estilo.json"))
+
+
 def _base(n: int, titulo: str) -> str:
     return "%02d-%s" % (n, nome_de_arquivo(titulo) or "corte")
 
@@ -182,7 +187,7 @@ def _renderizar(m: Momento, base: str, pasta: Path, info: dict, audio: Path, blo
     t0 = achar_t0(trecho, audio, m.ini, margem=max(0.0, m.ini - faixa[0]))
     _salvar_quadro(trecho, t0 + dur / 2, pasta / "trechos" / ("%02d-quadro.jpg" % m.n))
     pls = planos(trecho, t0, dur, m.layout, m.camera)
-    estilo = carregar_estilo(pasta / "estilo.json")
+    estilo = estilo_do_video(pasta)
     saida = cortes / (base + ".mp4")
     parcial = cortes / (base + ".parcial.mp4")  # só vira o .mp4 se o render terminar
     try:
@@ -272,6 +277,8 @@ def _etapas(tr: Trabalho, cfg: Config, marcar) -> None:
     marcar(fracao=1.0)
     if not mantidos:
         _escrever_json(pasta / "momentos.json", [])
+        _escrever_json(pasta / "escolha.json",  # rodar de novo não paga a IA outra vez
+                       {"lingua_saida": tr.lingua_saida, "quantos": tr.quantos, "gancho": tr.gancho})
         marcar("pronto", 1.0, "Pronto, mas nenhum momento passou de 60 pontos. "
                               "O vídeo pode não ter fala com momentos fortes o bastante.")
         return
@@ -342,7 +349,7 @@ def _cortar_todos(tr: Trabalho, cfg: Config, pasta: Path, t: Transcricao, info: 
     gravar()
     _escrever_json(pasta / "escolha.json",
                    {"lingua_saida": tr.lingua_saida, "quantos": tr.quantos, "gancho": tr.gancho})
-    estilo = carregar_estilo(pasta / "estilo.json")
+    estilo = estilo_do_video(pasta)
     for i, (m, entrada) in enumerate(zip(mantidos, entradas)):
         marcar(fracao=i / len(mantidos), mensagem="Montando o corte %d de %d…" % (i + 1, len(mantidos)))
         base = _base(m.n, m.titulo)
@@ -393,7 +400,7 @@ def regerar(tr: Trabalho, n: int, mudancas: dict, cfg: Config) -> Path:
     caminho_blocos = pasta / "legendas" / ("%02d.json" % n)
     blocos = None if mudou_tempo else _ler_blocos(caminho_blocos)
     if blocos is None:
-        estilo = carregar_estilo(pasta / "estilo.json")
+        estilo = estilo_do_video(pasta)
         blocos = blocos_do_corte(m, t, tr.lingua_saida, cfg, estilo.palavras_por_bloco)
         _salvar_blocos(caminho_blocos, blocos)
 
@@ -474,7 +481,7 @@ def promover(tr: Trabalho, k: int, cfg: Config) -> Path:
     info = _ler_json(pasta / "info.json")
     audio = baixar_audio(info, pasta, tr.cookies)
     t = transcrever(audio, pasta, cfg)  # vem do cache
-    estilo = carregar_estilo(pasta / "estilo.json")
+    estilo = estilo_do_video(pasta)
     blocos = blocos_do_corte(m, t, tr.lingua_saida, cfg, estilo.palavras_por_bloco)
     _salvar_blocos(pasta / "legendas" / ("%02d.json" % n), blocos)
     garantir_recursos()

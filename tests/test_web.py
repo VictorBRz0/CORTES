@@ -62,7 +62,7 @@ def falso(monkeypatch, cfg):
 
 @pytest.fixture
 def cliente(cfg, casa, falso):
-    with TestClient(web.criar_app(obter_config=lambda: cfg)) as c:
+    with TestClient(web.criar_app(obter_config=lambda: cfg), base_url="http://127.0.0.1") as c:
         yield c
 
 
@@ -205,7 +205,7 @@ def test_estimar_erro_em_portugues(cliente, monkeypatch):
 def test_config_invalida_nao_derruba(casa, falso):
     def sem_config():
         raise ErroConfig("Falta a chave 'anthropic_key' no arquivo /x/config.toml.")
-    with TestClient(web.criar_app(obter_config=sem_config)) as c:
+    with TestClient(web.criar_app(obter_config=sem_config), base_url="http://127.0.0.1") as c:
         assert c.get("/").status_code == 200
         d = c.get("/api/config").json()
         assert d["ok"] is False and "anthropic_key" in d["erro"] and d["caminho"].endswith("config.toml")
@@ -215,7 +215,7 @@ def test_config_invalida_nao_derruba(casa, falso):
 
 def test_reinicio_marca_interrompido_e_tenta_de_novo(cfg, casa, falso):
     falso["segurar"] = threading.Event()
-    with TestClient(web.criar_app(obter_config=lambda: cfg)) as c:
+    with TestClient(web.criar_app(obter_config=lambda: cfg), base_url="http://127.0.0.1") as c:
         a = _novo(c)
         _esperar(c, a, ("baixando",))
     salvo = json.loads((casa / "trabalhos.json").read_text(encoding="utf-8"))
@@ -225,7 +225,7 @@ def test_reinicio_marca_interrompido_e_tenta_de_novo(cfg, casa, falso):
     salvo[0]["estado"] = "baixando"
     (casa / "trabalhos.json").write_text(json.dumps(salvo), encoding="utf-8")
     falso["segurar"] = None
-    with TestClient(web.criar_app(obter_config=lambda: cfg)) as c:
+    with TestClient(web.criar_app(obter_config=lambda: cfg), base_url="http://127.0.0.1") as c:
         d = c.get("/api/trabalhos/%s" % a).json()
         assert d["estado"] == "erro" and "Interrompido" in d["mensagem"]
         assert c.post("/api/trabalhos/%s/tentar" % a).status_code == 200
@@ -237,3 +237,61 @@ def test_pagina_estatica(cliente):
     assert r.status_code == 200 and "Cortes Virais" in r.text
     assert cliente.get("/static/app.js").status_code == 200
     assert cliente.get("/static/app.css").status_code == 200
+
+
+@pytest.mark.parametrize("link", ["--exec=rm -rf ~", "file:///etc/passwd", "https://youtu.be/a b",
+                                  "https://youtu.be/a\nb", "-o/tmp/x https://youtu.be/a"])
+def test_links_perigosos_recusados(cliente, link):
+    r = cliente.post("/api/trabalhos", json={"link": link})
+    assert r.status_code == 422, link
+    assert cliente.get("/api/estimar", params={"link": link}).status_code == 422
+    assert cliente.get("/api/trabalhos").json() == []
+
+
+def test_host_estranho_recusado(cliente):
+    assert cliente.get("/api/trabalhos", headers={"host": "malvado.com"}).status_code == 400
+    assert cliente.get("/api/trabalhos", headers={"host": "localhost:8765"}).status_code == 200
+    assert cliente.get("/api/trabalhos", headers={"host": "127.0.0.1:8765"}).status_code == 200
+
+
+def test_config_que_quebra_nao_mata_a_fila(cfg, casa, falso):
+    vezes = []
+
+    def config_estranha():
+        vezes.append(1)
+        if len(vezes) == 2:  # a 1ª chamada é a do POST; a 2ª, a do worker
+            raise PermissionError("sem permissão para ler config.toml")
+        return cfg
+
+    with TestClient(web.criar_app(obter_config=config_estranha), base_url="http://127.0.0.1") as c:
+        a = _novo(c)
+        d = _esperar(c, a, ("erro",))
+        assert "configuração" in d["mensagem"] and "PermissionError" in d["mensagem"]
+        b = _novo(c)
+        _esperar(c, b, ("pronto",))  # o worker continua vivo
+
+
+def test_estilo_global(cliente, casa):
+    d = cliente.get("/api/estilo").json()
+    assert d == {"cor_destaque": "#FFD60A", "tamanho_legenda": 92, "palavras_por_bloco": 3, "maiusculas": True}
+    novo = {"cor_destaque": "#ff3366", "tamanho_legenda": 110, "palavras_por_bloco": 1, "maiusculas": False}
+    r = cliente.put("/api/estilo", json=novo)
+    assert r.status_code == 200, r.text
+    assert r.json()["cor_destaque"] == "#FF3366"
+    salvo = json.loads((casa / "estilo.json").read_text(encoding="utf-8"))
+    assert salvo["tamanho_legenda"] == 110 and salvo["maiusculas"] is False
+    assert cliente.get("/api/estilo").json()["palavras_por_bloco"] == 1
+
+
+@pytest.mark.parametrize("ruim,campo", [
+    ({"cor_destaque": "amarelo"}, "cor"),
+    ({"tamanho_legenda": 500}, "tamanho"),
+    ({"palavras_por_bloco": 0}, "palavras"),
+    ({"maiusculas": "sim"}, "maiúsculas"),
+    ({"tamanho_legenda": True}, "tamanho"),
+    ({"fonte": "Comic Sans"}, "fonte"),
+])
+def test_estilo_invalido(cliente, casa, ruim, campo):
+    r = cliente.put("/api/estilo", json=ruim)
+    assert r.status_code == 422 and campo in r.json()["erro"].lower()
+    assert not (casa / "estilo.json").exists()

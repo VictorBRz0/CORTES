@@ -79,6 +79,56 @@
     </form>
   </section>
 
+  <details class="estilo" id="estilo">
+    <summary>
+      <span class="estilo-resumo-nome">Estilo da legenda</span>
+      <span class="estilo-resumo" id="estilo-resumo" aria-hidden="true"></span>
+      <small>vale para todos os próximos cortes</small>
+    </summary>
+    <form id="form-estilo" class="estilo-corpo" autocomplete="off" novalidate>
+      <div class="estilo-campos">
+        <div class="opcao">
+          <span class="opcao-nome" id="cor-nome">Cor de destaque</span>
+          <div class="cores" role="radiogroup" aria-labelledby="cor-nome" id="cores"></div>
+          <label class="cor-livre" title="Escolher outra cor">
+            <span class="sr">Outra cor</span>
+            <input type="color" id="cor-livre" value="#ffd60a">
+          </label>
+        </div>
+
+        <label class="opcao">
+          <span class="opcao-nome">Tamanho</span>
+          <input type="range" id="tamanho" min="50" max="140" step="2" value="92">
+          <output id="tamanho-valor" for="tamanho">92</output>
+        </label>
+
+        <div class="opcao">
+          <span class="opcao-nome" id="palavras-nome">Palavras por vez</span>
+          <div class="passo" role="group" aria-labelledby="palavras-nome">
+            <button type="button" class="passo-btn" data-palavras="-1" aria-label="Menos uma palavra">−</button>
+            <output id="palavras" aria-live="polite">3</output>
+            <button type="button" class="passo-btn" data-palavras="1" aria-label="Mais uma palavra">+</button>
+          </div>
+        </div>
+
+        <label class="opcao interruptor">
+          <input type="checkbox" id="maiusculas" checked>
+          <span class="interruptor-trilho" aria-hidden="true"></span>
+          <span class="opcao-nome">Maiúsculas</span>
+        </label>
+      </div>
+
+      <div class="estilo-previa" aria-label="Prévia da legenda">
+        <p id="previa"></p>
+      </div>
+
+      <div class="estilo-acoes">
+        <button type="submit" class="btn btn-secundario" id="salvar-estilo" disabled>Salvar estilo</button>
+        <span class="regerar-status" id="estilo-status" aria-live="polite"></span>
+      </div>
+    </form>
+  </details>
+
   <section class="trabalhos" aria-labelledby="trabalhos-titulo">
     <h2 id="trabalhos-titulo">Trabalhos</h2>
     <ol class="lista" id="lista"></ol>

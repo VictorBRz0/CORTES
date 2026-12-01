@@ -22,13 +22,15 @@ from typing import Callable
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from cortes import config as config_mod
 from cortes.baixar import ErroDownload, baixar_info
-from cortes.config import Config, ErroConfig, carregar_config
+from cortes.config import Config, ErroConfig, carregar_config, pasta_casa
+from cortes.render.textos import Estilo, carregar_estilo, validar_estilo
 from cortes.trabalho import ERROS_CONHECIDOS, Trabalho, promover, regerar, rodar
 from cortes.transcrever import estimar_custo
 
@@ -38,10 +40,8 @@ ESTATICOS = Path(__file__).parent / "static"
 RODANDO = ("baixando", "transcrevendo", "escolhendo", "cortando")
 INTERROMPIDO = "Interrompido — clique em tentar de novo."
 NAVEGADORES = ("chrome", "safari", "firefox", "edge", "brave", "opera", "chromium")
-
-
-def pasta_casa() -> Path:
-    return Path(os.environ.get("CORTES_HOME") or Path.home() / ".cortes-virais")
+HOSTS = ["127.0.0.1", "localhost"]  # outro Host = página de outro site tentando falar com o programa
+CAMPOS_ESTILO = ("cor_destaque", "tamanho_legenda", "palavras_por_bloco", "maiusculas")
 
 
 class Erro(Exception):
@@ -186,6 +186,13 @@ class Central:
                 tr.estado, tr.mensagem = "erro", str(e)
                 self.salvar()
                 continue
+            except Exception as e:  # noqa: BLE001 — a fila nunca pode morrer
+                log.error("Erro ao ler a configuração (%s)", type(e).__name__, exc_info=e)
+                tr.estado = "erro"
+                tr.mensagem = ("Não consegui ler o arquivo de configuração (%s). Confira o arquivo "
+                               "e clique em tentar de novo." % type(e).__name__)
+                self.salvar()
+                continue
             rodar(tr, cfg, lambda _t: self.salvar())
             self.salvar()
             if tr.pasta is not None:
@@ -275,6 +282,7 @@ def criar_app(obter_config: Callable[[], Config] = carregar_config, casa: Path |
 
     app = FastAPI(title="Cortes Virais", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.central = central
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=HOSTS)
 
     def cfg_ou_erro() -> Config:
         try:
@@ -314,6 +322,30 @@ def criar_app(obter_config: Callable[[], Config] = carregar_config, casa: Path |
             return {"ok": False, "erro": str(e), "caminho": str(config_mod.CAMINHO_PADRAO)}
         return {"ok": True, "erro": None, "caminho": str(config_mod.CAMINHO_PADRAO),
                 "pasta_saida": str(cfg.pasta_saida)}
+
+    # ---- estilo da legenda (global; o estilo.json da pasta de um vídeo, se existir, vale por cima)
+    def _estilo_publico(e: Estilo) -> dict:
+        return {k: getattr(e, k) for k in CAMPOS_ESTILO}
+
+    @app.get("/api/estilo")
+    def ver_estilo():
+        return _estilo_publico(carregar_estilo(central.casa / "estilo.json"))
+
+    @app.put("/api/estilo")
+    def mudar_estilo(dado: dict):
+        estranhos = sorted(set(dado) - set(CAMPOS_ESTILO))
+        if estranhos:
+            raise Erro(422, "Campo de estilo desconhecido: %s." % ", ".join(estranhos))
+        atual = carregar_estilo(central.casa / "estilo.json")
+        try:
+            novo = validar_estilo(dado, atual)
+        except ValueError as e:
+            raise Erro(422, str(e)) from None
+        try:
+            _gravar_json(central.casa / "estilo.json", _estilo_publico(novo))
+        except OSError:
+            raise Erro(500, "Não consegui salvar o estilo em %s." % central.casa) from None
+        return _estilo_publico(novo)
 
     # ---- trabalhos
     @app.post("/api/trabalhos")

@@ -22,6 +22,14 @@ def _momento(n, ini, titulo):
                    hashtags=["gta6", "cortes", "live", "games"])
 
 
+@pytest.fixture(autouse=True)
+def casa(tmp_path, monkeypatch):
+    """O estilo global sai de uma casa temporária (nunca da pasta do usuário)."""
+    casa = tmp_path / "casa"
+    monkeypatch.setenv("CORTES_HOME", str(casa))
+    return casa
+
+
 @pytest.fixture
 def cfg(tmp_path):
     return Config(groq_key="g", openai_key=None, anthropic_key="a", pasta_saida=tmp_path / "saida")
@@ -368,3 +376,41 @@ def test_promover_falha_nao_mexe_nas_listas(cfg, etapas, monkeypatch):
         tb.promover(tr, 0, cfg)
     assert len(json.loads((tr.pasta / "quase.json").read_text(encoding="utf-8"))) == 1
     assert len(json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8"))) == 2
+
+
+def test_zero_momentos_nao_paga_a_ia_de_novo(cfg, etapas, monkeypatch):
+    etapas["escolha"]["r"] = ([], [])
+    vezes = []
+    monkeypatch.setattr(tb, "escolher", lambda *a, **k: vezes.append(1) or ([], []))
+    _rodar(cfg)
+    tr, _ = _rodar(cfg)
+    assert tr.estado == "pronto" and "nenhum momento passou de 60" in tr.mensagem
+    assert len(vezes) == 1
+
+
+def test_estilo_global_com_ajuste_do_video(cfg, etapas, monkeypatch, casa):
+    vistos = []
+
+    def montar(trecho, t0, dur, planos, blocos, momento, estilo, saida, folha):
+        vistos.append(estilo)
+        Path(saida).write_bytes(b"mp4")
+        Path(folha).write_bytes(b"jpg")
+
+    palavras = []
+
+    def blocos_do_corte(m, t, lingua_saida, cfg_, palavras_por_bloco=3, cliente=None):
+        palavras.append(palavras_por_bloco)
+        return [Bloco("oi", 0.0, 1.0, [Palavra("oi", 0.0, 1.0)])]
+
+    monkeypatch.setattr(tb, "montar", montar)
+    monkeypatch.setattr(tb, "blocos_do_corte", blocos_do_corte)
+    casa.mkdir(parents=True)
+    (casa / "estilo.json").write_text(json.dumps({"cor_destaque": "#FF0000", "tamanho_legenda": 80,
+                                                  "palavras_por_bloco": 2, "maiusculas": False}), encoding="utf-8")
+    _rodar(cfg)
+    assert vistos[0].cor_destaque == "#FF0000" and vistos[0].tamanho_legenda == 80 and vistos[0].maiusculas is False
+    assert palavras[0] == 2
+    pasta = cfg.pasta_saida / "abc123"
+    (pasta / "estilo.json").write_text(json.dumps({"tamanho_legenda": 110}), encoding="utf-8")
+    tb.regerar(tb.Trabalho.carregar(pasta), 1, {"gancho": "OUTRO GANCHO"}, cfg)
+    assert vistos[-1].tamanho_legenda == 110 and vistos[-1].cor_destaque == "#FF0000"

@@ -638,6 +638,110 @@ function montarCorte(d, m, editavel) {
   return no;
 }
 
+// ------------------------------------------------------------ estilo da legenda (global)
+
+const CORES = [
+  ["#FFD60A", "Amarelo"],
+  ["#FF3D6E", "Rosa"],
+  ["#3FD3A2", "Verde"],
+  ["#4CC9F0", "Azul"],
+  ["#FF8A00", "Laranja"],
+  ["#FFFFFF", "Branco"],
+];
+const FRASE_PREVIA = ["ele", "não", "acreditou", "no", "que", "viu"];
+const estilo = { salvo: null, atual: null };
+
+function mesmoEstilo(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+
+function montarCores() {
+  const caixa = $("#cores");
+  caixa.replaceChildren(...CORES.map(([hex, nome]) => el("label", { title: nome },
+    el("input", { type: "radio", name: "cor", value: hex, "aria-label": nome,
+                  onchange: () => { estilo.atual.cor_destaque = hex; desenharEstilo(); } }),
+    el("span", { style: "--c:" + hex }))));
+}
+
+function desenharEstilo() {
+  const e = estilo.atual;
+  if (!e) return;
+  const pronta = CORES.some(([hex]) => hex === e.cor_destaque);
+  $$("#cores input").forEach((r) => { r.checked = r.value === e.cor_destaque; });
+  $(".cor-livre").classList.toggle("escolhida", !pronta);
+  $("#cor-livre").value = e.cor_destaque.toLowerCase();
+  $("#tamanho").value = e.tamanho_legenda;
+  $("#tamanho-valor").textContent = e.tamanho_legenda;
+  $("#palavras").textContent = e.palavras_por_bloco;
+  $("#maiusculas").checked = e.maiusculas;
+
+  // prévia: o bloco com N palavras, a segunda "sendo dita"
+  const bloco = FRASE_PREVIA.slice(0, e.palavras_por_bloco);
+  const ativa = Math.min(1, bloco.length - 1);
+  const p = $("#previa");
+  p.style.setProperty("--destaque", e.cor_destaque);
+  p.style.setProperty("--tam", Math.round(e.tamanho_legenda * 0.32) + "px");
+  p.replaceChildren(...bloco.flatMap((w, i) => {
+    const t = e.maiusculas ? w.toUpperCase() : w;
+    return [i ? " " : "", i === ativa ? el("b", { text: t }) : t];
+  }));
+  const r = $("#estilo-resumo");
+  r.style.setProperty("--destaque", e.cor_destaque);
+  const pal = e.maiusculas ? ["ELE", "NÃO"] : ["ele", "não"];
+  r.replaceChildren(pal[0] + " ", el("b", { text: pal[1] }));
+
+  const mudou = !mesmoEstilo(e, estilo.salvo);
+  $("#salvar-estilo").disabled = !mudou;
+  const st = $("#estilo-status");
+  if (mudou) { st.className = "regerar-status"; st.textContent = "Mudanças ainda não salvas."; }
+}
+
+async function carregarEstilo() {
+  try {
+    estilo.salvo = await api("GET", "/api/estilo");
+    estilo.atual = { ...estilo.salvo };
+    desenharEstilo();
+  } catch (e) {
+    $("#estilo-status").textContent = e.message;
+  }
+}
+
+montarCores();
+$("#cor-livre").addEventListener("input", (ev) => {
+  if (!estilo.atual) return;
+  estilo.atual.cor_destaque = ev.target.value.toUpperCase();
+  desenharEstilo();
+});
+$("#tamanho").addEventListener("input", (ev) => {
+  if (!estilo.atual) return;
+  estilo.atual.tamanho_legenda = Number(ev.target.value);
+  desenharEstilo();
+});
+$$("[data-palavras]").forEach((b) => b.addEventListener("click", () => {
+  if (!estilo.atual) return;
+  estilo.atual.palavras_por_bloco = Math.min(6, Math.max(1, estilo.atual.palavras_por_bloco + Number(b.dataset.palavras)));
+  desenharEstilo();
+}));
+$("#maiusculas").addEventListener("change", (ev) => {
+  if (!estilo.atual) return;
+  estilo.atual.maiusculas = ev.target.checked;
+  desenharEstilo();
+});
+$("#form-estilo").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const st = $("#estilo-status");
+  $("#salvar-estilo").disabled = true;
+  try {
+    estilo.salvo = await api("PUT", "/api/estilo", estilo.atual);
+    estilo.atual = { ...estilo.salvo };
+    desenharEstilo();
+    st.className = "regerar-status bom";
+    st.textContent = "Salvo. Vale para os próximos cortes e para o que você regerar.";
+  } catch (e) {
+    st.className = "regerar-status ruim";
+    st.textContent = e.message;
+    $("#salvar-estilo").disabled = false;
+  }
+});
+
 // ------------------------------------------------------------ laço
 
 async function ciclo() {
@@ -650,6 +754,7 @@ async function ciclo() {
 }
 
 verConfig();
+carregarEstilo();
 ciclo().then(() => {
   const pronto = estado.trabalhos.find((t) => t.estado === "pronto");
   if (pronto && !estado.aberto) abrir(pronto.id, false);

@@ -37,24 +37,62 @@ class Estilo:
     maiusculas: bool = True
 
 
-def carregar_estilo(caminho: Path) -> Estilo:
-    """Lê estilo.json; chaves desconhecidas ou com tipo errado são ignoradas."""
+# Limites aceitos para cada campo do estilo (vale para estilo.json e para a página).
+LIMITES_ESTILO = {"tamanho_legenda": (50, 140), "palavras_por_bloco": (1, 6), "altura_legenda": (0.3, 0.85)}
+_COR = re.compile(r"^#[0-9A-Fa-f]{6}$")
+_NOMES_ESTILO = {"cor_destaque": "Cor de destaque", "tamanho_legenda": "Tamanho da legenda",
+                 "palavras_por_bloco": "Palavras por vez", "altura_legenda": "Altura da legenda",
+                 "maiusculas": "Maiúsculas"}
+
+
+def _valor_do_estilo(nome: str, v):
+    """O valor normalizado do campo `nome`, ou ValueError (em português) se ele não serve."""
+    base = getattr(Estilo(), nome)
+    rotulo = _NOMES_ESTILO[nome]
+    if nome == "cor_destaque":
+        if not isinstance(v, str) or not _COR.match(v.strip()):
+            raise ValueError("%s inválida: use uma cor no formato #RRGGBB." % rotulo)
+        return v.strip().upper()
+    if isinstance(base, bool):
+        if not isinstance(v, bool):
+            raise ValueError("%s: use verdadeiro ou falso." % rotulo)
+        return v
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or (isinstance(base, int) and v != int(v)):
+        raise ValueError("%s inválido: precisa ser um número." % rotulo)
+    lo, hi = LIMITES_ESTILO[nome]
+    if not lo <= v <= hi:
+        raise ValueError("%s precisa ficar entre %s e %s." % (rotulo, lo, hi))
+    return type(base)(v)
+
+
+def validar_estilo(dado, base: Estilo | None = None) -> Estilo:
+    """Versão estrita (para a página): campo desconhecido ou valor ruim levanta ValueError em português."""
+    if not isinstance(dado, dict):
+        raise ValueError("Estilo inválido.")
+    desconhecidos = sorted(set(dado) - set(_NOMES_ESTILO))
+    if desconhecidos:
+        raise ValueError("Campo de estilo desconhecido: %s." % ", ".join(desconhecidos))
+    return replace(base or Estilo(), **{k: _valor_do_estilo(k, v) for k, v in dado.items()})
+
+
+def carregar_estilo(caminho: Path, base: Estilo | None = None) -> Estilo:
+    """Lê estilo.json por cima de `base` (padrão: Estilo()); chaves desconhecidas ou valores ruins são ignorados."""
+    base = base or Estilo()
     try:
         dado = json.loads(Path(caminho).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return Estilo()
+        return base
     if not isinstance(dado, dict):
-        return Estilo()
-    padrao, troca = Estilo(), {}
+        return base
+    troca = {}
     for f in fields(Estilo):
-        v, base = dado.get(f.name), getattr(padrao, f.name)
-        if v is None or isinstance(v, bool) != isinstance(base, bool):
+        if dado.get(f.name) is None:
             continue
-        if isinstance(base, float) and isinstance(v, (int, float)):
-            troca[f.name] = float(v)
-        elif type(v) is type(base):
-            troca[f.name] = v
-    return replace(padrao, **troca)
+        try:
+            troca[f.name] = _valor_do_estilo(f.name, dado[f.name])
+        except ValueError:
+            continue
+    return replace(base, **troca)
 
 
 def cor(h: str) -> tuple[int, int, int]:

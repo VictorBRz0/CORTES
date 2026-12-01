@@ -1,6 +1,7 @@
 """Configuracao do Cortes Virais, lida de ~/.cortes-virais/config.toml."""
 from __future__ import annotations
 
+import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -8,6 +9,11 @@ from typing import Literal
 
 CAMINHO_PADRAO = Path.home() / ".cortes-virais" / "config.toml"
 PASTA_SAIDA_PADRAO = Path.home() / "CortesVirais"
+
+
+def pasta_casa() -> Path:
+    """Pasta do programa: ~/.cortes-virais, ou CORTES_HOME (usado nos testes)."""
+    return Path(os.environ.get("CORTES_HOME") or Path.home() / ".cortes-virais")
 
 
 class ErroConfig(Exception):
