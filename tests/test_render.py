@@ -1,5 +1,4 @@
 import json
-import math
 import shutil
 import subprocess
 import wave
@@ -19,20 +18,27 @@ L, A = 1080, 1920
 
 @pytest.fixture(autouse=True)
 def assets(tmp_path, monkeypatch):
-    """Recursos numa pasta temporária (nunca na pasta do usuário), só com a fonte."""
+    """Recursos numa pasta temporária (nunca na pasta do usuário), começando vazia."""
     pasta = tmp_path / "assets"
     pasta.mkdir()
-    if FONTE_TESTE.exists():
-        shutil.copy(FONTE_TESTE, pasta / recursos.FONTE)
     monkeypatch.setenv("CORTES_ASSETS", str(pasta))
     return pasta
+
+
+@pytest.fixture
+def anton(assets):
+    """A fonte Anton na pasta de recursos; sem a cópia local, os testes que desenham texto são pulados."""
+    if not FONTE_TESTE.exists():
+        pytest.skip("fonte Anton ausente em %s" % FONTE_TESTE)
+    shutil.copy(FONTE_TESTE, assets / recursos.FONTE)
+    return assets / recursos.FONTE
 
 
 @pytest.fixture(scope="module")
 def trecho(tmp_path_factory):
     arq = tmp_path_factory.mktemp("video") / "trecho.mp4"
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=1920x1080:duration=8:rate=30",
-                    "-f", "lavfi", "-i", "sine=frequency=440:duration=8", "-c:v", "libx264", "-preset", "ultrafast",
+                    "-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*440*t)*(0.55+0.45*sin(2*PI*1.3*t)*sin(2*PI*0.37*t)):s=48000:d=8", "-c:v", "libx264", "-preset", "ultrafast",
                     "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(arq)], check=True)
     return arq
 
@@ -52,9 +58,11 @@ def _probe(arq):
     return json.loads(r.stdout)
 
 
-def _rms_db(arq, inicio=None, duracao=None):
-    x = mt.audio(arq, inicio, duracao).astype(np.float64)
-    return 20 * math.log10(np.sqrt(np.mean(x ** 2)) + 1e-9)
+def _envelope(x, bloco=1600):
+    """Volume a cada 0,1 s."""
+    x = np.abs(x.astype(np.float64))
+    n = len(x) // bloco * bloco
+    return x[:n].reshape(-1, bloco).mean(axis=1)
 
 
 def _montar(trecho, tmp_path, momento, layout_="centro"):
@@ -66,7 +74,7 @@ def _montar(trecho, tmp_path, momento, layout_="centro"):
 
 # ---------- saída ----------
 
-def test_saida_vertical(trecho, tmp_path):
+def test_saida_vertical(anton, trecho, tmp_path):
     saida, folha = _montar(trecho, tmp_path, _momento())
     d = _probe(saida)
     video = [s for s in d["streams"] if s["codec_type"] == "video"]
@@ -79,13 +87,26 @@ def test_saida_vertical(trecho, tmp_path):
         assert im.size == (6 * 360, 640)
 
 
-def test_audio_original(trecho, tmp_path):
+def test_audio_original(anton, trecho, tmp_path):
     saida, _ = _montar(trecho, tmp_path, _momento(gancho=""))
     assert len([s for s in _probe(saida)["streams"] if s["codec_type"] == "audio"]) == 1
-    assert abs(_rms_db(saida) - _rms_db(trecho, 1.0, 5.0)) <= 1.5
+    a, b = _envelope(mt.audio(saida)), _envelope(mt.audio(trecho, 1.0, 5.0))
+    n = min(len(a), len(b))
+    assert n >= 45
+    assert np.corrcoef(a[:n], b[:n])[0, 1] >= 0.9
 
 
-def test_layout_cheia_e_camera_montam(trecho, tmp_path):
+def test_trecho_sem_audio_da_erro(anton, tmp_path):
+    mudo = tmp_path / "mudo.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=640x360:duration=3:rate=30",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(mudo)], check=True)
+    with pytest.raises(RuntimeError, match="O trecho baixado não tem áudio."):
+        mt.montar(mudo, 0.5, 2.0, [layout.Plano(0.0, 0.0, "centro")], [], _momento(), textos.Estilo(),
+                  tmp_path / "s.mp4", tmp_path / "s.jpg")
+    assert not (tmp_path / "s.mp4").exists()
+
+
+def test_layout_cheia_e_camera_montam(anton, trecho, tmp_path):
     for lay in ("cheia", "camera"):
         pls = layout.planos(trecho, 1.0, 2.0, lay, (1500, 700, 400, 300) if lay == "camera" else None)
         saida = tmp_path / f"{lay}.mp4"
@@ -132,7 +153,7 @@ def _caixa_visivel(tela_rgba):
 
 
 @pytest.mark.parametrize("altura", [0.68, 0.95])
-def test_area_segura(altura):
+def test_area_segura(anton, altura):
     est = textos.Estilo(altura_legenda=altura)
     longo = [Palavra("INACREDITAVELMENTE", 0, 1), Palavra("ESPETACULAR", 1, 2), Palavra("DEMAIS", 2, 3)]
     for bloco, ativo in [(Bloco("INACREDITAVELMENTE ESPETACULAR DEMAIS", 0, 3, longo), 1),
@@ -146,7 +167,7 @@ def test_area_segura(altura):
         assert x_max <= 0.90 * L
 
 
-def test_area_segura_titulo_e_gancho():
+def test_area_segura_titulo_e_gancho(anton):
     est = textos.Estilo()
     for img, (x0, y0) in [
         (im := textos.imagem_do_titulo("Um título bem comprido que tem quarenta e cinco", est), textos.posicao_do_titulo(im, A - 100)),
@@ -157,7 +178,7 @@ def test_area_segura_titulo_e_gancho():
         assert y0 + img.shape[0] <= 0.88 * A
 
 
-def test_legenda_destaca_palavra_ativa():
+def test_legenda_destaca_palavra_ativa(anton):
     est = textos.Estilo()
     b = _blocos()[0]
     a0 = textos.imagem_da_legenda(b, 0, est)
@@ -167,7 +188,7 @@ def test_legenda_destaca_palavra_ativa():
     assert amarelo.any()
 
 
-def test_emoji_sem_fonte(monkeypatch, tmp_path):
+def test_emoji_sem_fonte(anton, monkeypatch, tmp_path):
     monkeypatch.setattr(textos, "FONTE_EMOJI", tmp_path / "nao-existe.ttc")
     assert textos.texto_visivel("UAU 😳") == "UAU"
     est = textos.Estilo()
@@ -175,7 +196,7 @@ def test_emoji_sem_fonte(monkeypatch, tmp_path):
     assert np.array_equal(img, textos.imagem_do_gancho("UAU", est))
 
 
-def test_maiusculas_desligadas():
+def test_maiusculas_desligadas(anton):
     est = textos.Estilo(maiusculas=False)
     assert not np.array_equal(textos.imagem_do_titulo("Oi", est), textos.imagem_do_titulo("OI", est))
 
@@ -205,6 +226,19 @@ def test_auto_sem_modelo_vira_centro(trecho):
     assert not (recursos.pasta_de_recursos() / recursos.MODELO_ROSTO).exists()
     pls = layout.planos(trecho, 1.0, 5.0, "auto", None)
     assert [p.modo for p in pls] == ["centro"]
+
+
+def test_rostos_sem_modelo_nao_fica_em_cache(tmp_path, monkeypatch):
+    criados = []
+    monkeypatch.setattr(layout, "Rostos", lambda m: criados.append(m) or object())
+    modelo = tmp_path / recursos.MODELO_ROSTO
+    layout._rostos(modelo)
+    layout._rostos(modelo)
+    assert len(criados) == 2  # sem o modelo: tenta de novo a cada vez
+    modelo.write_bytes(b"x")
+    a, b = layout._rostos(modelo), layout._rostos(modelo)
+    assert a is b and len(criados) == 3  # com o modelo: um detector só
+    layout._rostos_do_arquivo.cache_clear()
 
 
 def test_rostos_com_modelo():
@@ -257,13 +291,13 @@ def test_achar_t0_sem_casar_usa_margem(tmp_path):
 # ---------- recursos ----------
 
 def test_recursos_pula_o_que_ja_existe(assets, monkeypatch):
+    (assets / recursos.FONTE).write_bytes(b"x")
     (assets / recursos.MODELO_ROSTO).write_bytes(b"x")
     monkeypatch.setattr(recursos, "_baixar", lambda urls, destino: pytest.fail("não devia baixar"))
     assert recursos.garantir_recursos() == assets
 
 
 def test_recursos_falha_no_modelo_nao_quebra(assets, monkeypatch):
-    (assets / recursos.FONTE).unlink(missing_ok=True)
     pedidos = []
 
     def falso(urls, destino):

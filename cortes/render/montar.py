@@ -81,6 +81,12 @@ def achar_t0(trecho: Path, audio_da_live: Path, ini: float, margem: float = 2.0)
     return t0
 
 
+def _tem_audio(arquivo: Path) -> bool:
+    r = subprocess.run([_ffmpeg(), "-hide_banner", "-nostdin", "-i", str(arquivo)], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    return any("Stream #" in ln and "Audio:" in ln for ln in r.stderr.splitlines())
+
+
 # ---------- codificador ----------
 
 def _encoders() -> str:
@@ -170,10 +176,13 @@ def montar(trecho: Path, t0: float, dur: float, planos: list[Plano], blocos: lis
     rcs = [recortes(p, W, H) for p in planos]
     total = max(1, int(round(dur * FPS)))
     dur_real = total / float(FPS)
-    som = "afade=t=in:d=0.04,afade=t=out:st=%.3f:d=0.1" % max(0.0, dur_real - 0.1)
+    if not _tem_audio(trecho):
+        cap.release()
+        raise RuntimeError("O trecho baixado não tem áudio.")
+    som = "loudnorm=I=-14:TP=-1.5:LRA=11,afade=t=in:d=0.04,afade=t=out:st=%.3f:d=0.1" % max(0.0, dur_real - 0.1)
     cmd = [_ffmpeg(), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", "%dx%d" % (L, A), "-r", str(FPS),
            "-i", "-", "-ss", "%.3f" % t0, "-t", "%.3f" % dur_real, "-i", str(trecho),
-           "-map", "0:v", "-map", "1:a:0?", "-af", som] + codificador() + [
+           "-map", "0:v", "-map", "1:a:0", "-af", som] + codificador() + [
            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart",
            "-shortest", str(saida)]
     img_gancho = textos.imagem_do_gancho(momento.gancho, estilo) if momento.gancho else None

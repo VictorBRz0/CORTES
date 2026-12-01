@@ -56,8 +56,17 @@ class Rostos:
 
 
 @lru_cache(maxsize=4)
-def _rostos(modelo: Path) -> Rostos:
+def _rostos_do_arquivo(modelo: Path, mudou: float) -> Rostos:
     return Rostos(modelo)
+
+
+def _rostos(modelo: Path) -> Rostos:
+    """Um detector por versão do arquivo. Sem o modelo não guarda nada: quando ele for baixado, passa a valer."""
+    try:
+        mudou = Path(modelo).stat().st_mtime
+    except OSError:
+        return Rostos(modelo)
+    return _rostos_do_arquivo(Path(modelo), mudou)
 
 
 def _tamanho(trecho: Path) -> tuple[int, int]:
