@@ -17,6 +17,7 @@ SOBRA_FINAL = 0.6
 TENTATIVAS = 2
 MIN_PEDACO = 0.25  # segundos mínimos por pedaço sem casamento antes de dividir com o vizinho
 PASSO_MIN = 0.05  # distância mínima entre inícios de pedaços
+FALA_MIN = 0.15  # duração mínima da fala de um pedaço casado (palavra com ini == fim)
 
 _LINGUAS = {
     "pt": "português", "en": "inglês", "es": "espanhol", "fr": "francês", "de": "alemão",
@@ -240,6 +241,10 @@ def _tempos_casados(textos: list[str], origens: list[str], pal: list[Palavra],
         for k, a, b in zip(grupo, fr, fr[1:]):
             ini[k], fala[k] = a, b
         i = j
+    for k in range(n):  # palavra sem duração (ini == fim): empresta um pouco do vão até o próximo
+        if fala[k] - ini[k] < FALA_MIN:
+            teto = ini[k + 1] if k + 1 < n else max(s_fim, ini[k] + FALA_MIN)
+            fala[k] = max(fala[k], min(ini[k] + FALA_MIN, teto))
     if any(b - a < PASSO_MIN for a, b in zip(ini, ini[1:])) or any(f <= a for a, f in zip(ini, fala)):
         return None
     return list(zip(ini, fala))
@@ -296,7 +301,11 @@ def _no_corte(blocos: list[Bloco], dur: float) -> list[Bloco]:
         if fim - ini < 0.01:
             continue
         r = lambda x: round(min(max(ini, x), fim), 3)  # noqa: E731
-        pal = [Palavra(p.texto, r(p.ini), r(p.fim)) for p in b.palavras or []]
+        pal = b.palavras or []
+        if pal and b.ini < ini:  # começou antes do corte: espalha as palavras no que sobrou
+            fala = pal[-1].fim if pal[-1].fim - ini >= PASSO_MIN * len(pal) else fim
+            pal = _palavras_sinteticas(" ".join(p.texto for p in pal), ini, min(fim, fala))
+        pal = [Palavra(p.texto, r(p.ini), r(p.fim)) for p in pal]
         out.append(Bloco(b.texto, r(ini), r(fim), pal or None))
     return out
 
@@ -332,8 +341,12 @@ def _prompt_traducao(de: str, para: str, por_bloco: int) -> str:
                    '{"pt": "he actually did", "origem": "que ele fez"}, {"pt": "that shit", "origem": "essa porra"}]')
     return (
         f"{alvo}\n\nRegras:\n{estilo}"
-        "- Traduza o sentido da frase, não palavra por palavra. Pode reordenar e enxugar enrolação (\"you know\", "
-        "\"I mean\", \"tipo\", \"né\") quando não fizer falta.\n"
+        "- Traduza o sentido da frase, não palavra por palavra. Pode reordenar as palavras só dentro do pedaço; "
+        "os pedaços seguem a ordem da fala.\n"
+        "- Pode cortar enrolação (\"you know\", \"like\", \"I mean\", \"tipo\", \"né\") quando não fizer "
+        "falta, mas o trecho cortado entra na origem do pedaço vizinho, para as origens continuarem cobrindo a "
+        "fala toda, na ordem.\n"
+        "- Só texto, sem emoji.\n"
         "- Nomes (pessoas, marcas, lugares) e números ficam como estão; números em algarismos.\n"
         f"- Divida a tradução de cada trecho em pedaços de no máximo {n} palavras e {LETRAS_POR_BLOCO} letras, sem "
         "cortar palavra, na ordem em que vão aparecer na tela (o campo `pt` é o texto da legenda).\n"

@@ -195,3 +195,29 @@ def test_blocos_clampados_ao_corte():
     f = Falso([_resp([[("x", "a b")]])])
     bl = lg.blocos_do_corte(_momento(10.0, 11.0), t, "pt", _cfg(), cliente=f)
     assert (bl[0].ini, bl[0].fim) == (0.0, 1.0)
+
+
+def test_palavra_sem_duracao_nao_perde_alinhamento():
+    pal = [Palavra("I", 10.0, 10.2), Palavra("can't", 10.2, 10.5), Palavra("believe", 10.5, 10.9),
+           Palavra("he", 11.2, 11.2), Palavra("did", 11.35, 11.6), Palavra("that", 11.6, 12.0)]
+    seg = Segmento("I can't believe he did that", 10.0, 12.0, pal)
+    bl = lg.alinhar_pedacos(seg, [("Não acredito", "I can't believe"), ("ele", "he"), ("fez isso", "did that")],
+                            10.0, 30.0)
+    assert [b.ini for b in bl] == pytest.approx([0.0, 1.2, 1.35])
+    assert bl[1].fim == pytest.approx(1.35)
+    _crescentes(bl, 30.0)
+
+
+def test_pedaco_que_comeca_antes_do_corte_redistribui_palavras():
+    t = Transcricao("en", [Segmento("one two three", 9.5, 10.5, [])])
+    f = Falso([_resp([[("um dois três", "one two three")]])])
+    bl = lg.blocos_do_corte(_momento(), t, "pt", _cfg(), cliente=f)
+    assert len(bl) == 1 and bl[0].ini == 0.0 and bl[0].fim == pytest.approx(0.5)
+    inis = [p.ini for p in bl[0].palavras]
+    assert inis[0] == 0.0 and all(b - a > 0.05 for a, b in zip(inis, inis[1:])) and inis[-1] < 0.5
+
+
+def test_prompt_ordem_enrolacao_e_emoji():
+    texto = lg._prompt_traducao("en", "pt", 3)
+    assert "dentro do pedaço" in texto and "sem emoji" in texto
+    assert "enrolação" in texto and "origem do pedaço vizinho" in texto
