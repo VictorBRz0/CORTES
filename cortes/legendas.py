@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import difflib
+import json
 import re
 from dataclasses import dataclass
 
 import anthropic
 
 from cortes.config import Config
-from cortes.escolher import ErroEscolha, _pedir_ferramenta
+from cortes.escolher import ErroEscolha, _estrangeiro, _pedir_ferramenta
 from cortes.tipos import Momento, Palavra, Segmento, Transcricao
 
 LETRAS_POR_BLOCO = 18
@@ -17,6 +18,7 @@ SOBRA_FINAL = 0.6
 TENTATIVAS = 2
 MIN_PEDACO = 0.25  # segundos mínimos por pedaço sem casamento antes de dividir com o vizinho
 PASSO_MIN = 0.05  # distância mínima entre inícios de pedaços
+MIN_TELA = 0.4  # tempo mínimo de um pedaço na tela, se houver vão até o próximo
 FALA_MIN = 0.15  # duração mínima da fala de um pedaço casado (palavra com ini == fim)
 
 _LINGUAS = {
@@ -58,6 +60,11 @@ class Bloco:
     ini: float
     fim: float
     palavras: list[Palavra] | None = None  # None → frase inteira (legendas antigas)
+
+
+def traduz(lingua_origem: str | None, lingua_saida: str | None) -> bool:
+    """A legenda é traduzida? Só quando as duas línguas são conhecidas e diferentes (como na escolha)."""
+    return _estrangeiro(lingua_origem, lingua_saida)
 
 
 def _lingua2(codigo: str) -> str:
@@ -280,10 +287,13 @@ def alinhar_pedacos(seg: Segmento, pedacos: list[tuple[str, str]], m_ini: float,
         tempos = list(zip(fr, fr[1:]))
     blocos: list[Bloco] = []
     for k, (texto, (ini, fala)) in enumerate(zip(textos, tempos)):
-        teto = tempos[k + 1][0] if k + 1 < len(tempos) else max(s_fim, fala)
-        fim = min(teto, fala + SOBRA_FINAL)
+        teto = tempos[k + 1][0] if k + 1 < len(tempos) else fala + SOBRA_FINAL  # _no_corte apara no próximo
         partes = partir_pedaco(texto, por_bloco)
-        fr = _dividir(ini, min(fala, fim), [_peso(p) for p in partes])
+        fim = min(teto, max(fala + SOBRA_FINAL, ini + MIN_TELA * len(partes)))
+        if fala - ini >= MIN_TELA * len(partes):
+            fr = _dividir(ini, min(fala, fim), [_peso(p) for p in partes])
+        else:  # fala curta: cada parte ganha até MIN_TELA, usando o vão depois da fala
+            fr = _dividir(ini, max(min(fala, fim), min(fim, ini + MIN_TELA * len(partes))), [1.0] * len(partes))
         for q, parte in enumerate(partes):
             p_ini, p_fala = fr[q], fr[q + 1]
             p_fim = p_fala if q + 1 < len(partes) else fim
@@ -325,9 +335,15 @@ def _prompt_traducao(de: str, para: str, por_bloco: int) -> str:
             "- Adapte gírias e palavrões para o equivalente brasileiro, nunca ao pé da letra (\"dude\"/\"bro\" → "
             "\"mano\"; \"holy shit\" → \"puta merda\"; \"that's insane\" → \"isso é surreal\"; \"I'm dead\" → "
             "\"morri\"). Mantenha o tom: se a pessoa xinga, a legenda xinga.\n")
-        exemplo = ('Trecho: Dude, I can\'t believe he actually did that shit\n'
-                   'Pedaços: [{"pt": "Mano, não acredito", "origem": "Dude, I can\'t believe"}, '
-                   '{"pt": "que ele fez", "origem": "he actually did"}, {"pt": "essa porra", "origem": "that shit"}]')
+        trecho = "Dude, I can't believe he actually did that shit"
+        exemplos = {
+            1: [("Mano,", "Dude,"), ("inacreditável,", "I can't believe"), ("ele", "he"), ("fez", "actually did"),
+                ("essa", "that"), ("porra", "shit")],
+            2: [("Mano,", "Dude,"), ("não acredito,", "I can't believe"), ("ele fez", "he actually did"),
+                ("essa porra", "that shit")],
+            3: [("Mano, não acredito", "Dude, I can't believe"), ("que ele fez", "he actually did"),
+                ("essa porra", "that shit")],
+        }
     else:
         alvo = (f"Você legenda vídeos de {_nome_lingua(de)} para {_nome_lingua(para)}, do jeito que se fala no dia "
                 "a dia.")
@@ -336,9 +352,18 @@ def _prompt_traducao(de: str, para: str, por_bloco: int) -> str:
             "tradução literal.\n"
             "- Adapte gírias e palavrões para o equivalente natural, nunca ao pé da letra. Mantenha o tom: se a "
             "pessoa xinga, a legenda xinga.\n")
-        exemplo = ('Trecho: Mano, não acredito que ele fez essa porra\n'
-                   'Pedaços: [{"pt": "Dude, no way", "origem": "Mano, não acredito"}, '
-                   '{"pt": "he actually did", "origem": "que ele fez"}, {"pt": "that shit", "origem": "essa porra"}]')
+        trecho = "Mano, não acredito que ele fez essa porra"
+        exemplos = {
+            1: [("Dude,", "Mano,"), ("unbelievable,", "não acredito"), ("he", "que ele"), ("did", "fez"),
+                ("that", "essa"), ("shit", "porra")],
+            2: [("Dude,", "Mano,"), ("no way,", "não acredito"), ("he did", "que ele fez"),
+                ("that shit", "essa porra")],
+            3: [("Dude, no way", "Mano, não acredito"), ("he actually did", "que ele fez"),
+                ("that shit", "essa porra")],
+        }
+    palavras = "1 palavra" if n == 1 else f"{n} palavras"
+    pedacos = json.dumps([{"pt": pt, "origem": o} for pt, o in exemplos[min(n, 3)]], ensure_ascii=False)
+    exemplo = f"Trecho: {trecho}\nPedaços: {pedacos}"
     return (
         f"{alvo}\n\nRegras:\n{estilo}"
         "- Traduza o sentido da frase, não palavra por palavra. Pode reordenar as palavras só dentro do pedaço; "
@@ -348,7 +373,7 @@ def _prompt_traducao(de: str, para: str, por_bloco: int) -> str:
         "fala toda, na ordem.\n"
         "- Só texto, sem emoji.\n"
         "- Nomes (pessoas, marcas, lugares) e números ficam como estão; números em algarismos.\n"
-        f"- Divida a tradução de cada trecho em pedaços de no máximo {n} palavras e {LETRAS_POR_BLOCO} letras, sem "
+        f"- Divida a tradução de cada trecho em pedaços de no máximo {palavras} e {LETRAS_POR_BLOCO} letras, sem "
         "cortar palavra, na ordem em que vão aparecer na tela (o campo `pt` é o texto da legenda).\n"
         "- Em cada pedaço, `origem` é o trecho exato da fala original que aquele pedaço traduz, copiado como "
         "está escrito no trecho. As origens seguem a ordem da fala, não se repetem e, juntas, cobrem a fala toda.\n"
@@ -356,7 +381,7 @@ def _prompt_traducao(de: str, para: str, por_bloco: int) -> str:
         "(ex.: [Música]).\n"
         "- Devolva exatamente um item em `segmentos` por trecho, na mesma ordem, chamando a ferramenta "
         "`registrar_traducoes`. Não explique nada.\n\n"
-        f"Exemplo (3 palavras por pedaço):\n{exemplo}")
+        f"Exemplo (até {palavras} por pedaço):\n{exemplo}")
 
 
 def _pedacos_validos(d: dict | None, quantos: int) -> list[list[tuple[str, str]]] | None:
@@ -397,7 +422,7 @@ def _traduzir(textos: list[str], de: str, para: str, cfg: Config, cliente,
 def blocos_do_corte(m: Momento, t: Transcricao, lingua_saida: str, cfg: Config,
                     palavras_por_bloco: int = 3, cliente=None) -> list[Bloco]:
     """Blocos de legenda do corte, com tempos relativos ao início dele."""
-    if _lingua2(t.lingua) == _lingua2(lingua_saida):
+    if not traduz(t.lingua, lingua_saida):
         return _blocos_palavra_a_palavra(m, t, palavras_por_bloco)
     segs = [s for s in t.segmentos if s.fim > m.ini and s.ini < m.fim and s.texto.strip()]
     if not segs:

@@ -28,7 +28,7 @@ from cortes.baixar import MARGEM
 from cortes.config import Config, ErroConfig, pasta_casa
 from cortes.escolher import ErroEscolha, escolher, validar_textos
 from cortes.janelas import montar_janelas
-from cortes.legendas import Bloco, ErroTraducao, blocos_do_corte
+from cortes.legendas import Bloco, ErroTraducao, blocos_do_corte, traduz
 from cortes.post import link_com_tempo, texto_do_post
 from cortes.render.layout import planos
 from cortes.render.montar import achar_t0, montar
@@ -399,6 +399,8 @@ def regerar(tr: Trabalho, n: int, mudancas: dict, cfg: Config) -> Path:
     mudou_tempo = (m.ini, m.fim) != (antes.ini, antes.fim)
     caminho_blocos = pasta / "legendas" / ("%02d.json" % n)
     blocos = None if mudou_tempo else _ler_blocos(caminho_blocos)
+    if blocos and traduz(t.lingua, tr.lingua_saida) and any(b.palavras is None for b in blocos):
+        blocos = None  # legenda traduzida antiga (frase inteira): refaz em pedaços sincronizados
     if blocos is None:
         estilo = estilo_do_video(pasta)
         blocos = blocos_do_corte(m, t, tr.lingua_saida, cfg, estilo.palavras_por_bloco)

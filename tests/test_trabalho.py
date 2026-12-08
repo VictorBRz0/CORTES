@@ -414,3 +414,25 @@ def test_estilo_global_com_ajuste_do_video(cfg, etapas, monkeypatch, casa):
     (pasta / "estilo.json").write_text(json.dumps({"tamanho_legenda": 110}), encoding="utf-8")
     tb.regerar(tb.Trabalho.carregar(pasta), 1, {"gancho": "OUTRO GANCHO"}, cfg)
     assert vistos[-1].tamanho_legenda == 110 and vistos[-1].cor_destaque == "#FF0000"
+
+
+def test_regerar_recalcula_legenda_traduzida_antiga(cfg, etapas):
+    tr, _ = _rodar(cfg, lingua_saida="en")  # a transcrição falsa é "pt": vídeo estrangeiro
+    caminho = tr.pasta / "legendas" / "01.json"
+    caminho.write_text(json.dumps([{"texto": "frase inteira", "ini": 0.0, "fim": 1.0, "palavras": None}]),
+                       encoding="utf-8")
+    antes = etapas["blocos"]
+    tb.regerar(tr, 1, {"gancho": "OUTRO"}, cfg)
+    assert etapas["blocos"] == antes + 1  # legenda antiga, frase inteira: refeita em pedaços
+    assert json.loads(caminho.read_text(encoding="utf-8"))[0]["palavras"] is not None
+    tb.regerar(tr, 1, {"gancho": "MAIS UM"}, cfg)
+    assert etapas["blocos"] == antes + 1  # agora o cache serve
+
+
+def test_regerar_mesma_lingua_usa_cache_sem_palavras(cfg, etapas):
+    tr, _ = _rodar(cfg)
+    caminho = tr.pasta / "legendas" / "01.json"
+    caminho.write_text(json.dumps([{"texto": "oi", "ini": 0.0, "fim": 1.0, "palavras": None}]), encoding="utf-8")
+    antes = etapas["blocos"]
+    tb.regerar(tr, 1, {"gancho": "OUTRO"}, cfg)
+    assert etapas["blocos"] == antes

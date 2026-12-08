@@ -80,7 +80,8 @@ def test_pedacos_alinhados():
                             10.0, 30.0, por_bloco=4)
     assert [b.texto for b in bl] == ["Não acredito", "que ele fez isso"]
     assert bl[0].ini == pytest.approx(0.0) and bl[0].fim <= 1.2 + 1e-9
-    assert bl[1].ini == pytest.approx(1.2) and bl[1].fim == pytest.approx(2.0)
+    assert bl[1].ini == pytest.approx(1.2) and 2.0 <= bl[1].fim <= 2.0 + lg.SOBRA_FINAL + 1e-9
+    assert bl[1].palavras[-1].ini < 2.0  # o destaque anda durante a fala, não na sobra
     assert [len(b.palavras) for b in bl] == [2, 4]
     _crescentes(bl, 30.0)
 
@@ -89,7 +90,7 @@ def test_casamento_normalizado():
     bl = lg.alinhar_pedacos(_seg_believe(), [("Não acredito", '"i CANT believe,'), ("que ele fez", "He did"),
                                              ("isso", "THAT!")], 10.0, 30.0)
     assert [b.ini for b in bl] == pytest.approx([0.0, 1.2, 1.6])
-    assert bl[-1].fim == pytest.approx(2.0)
+    assert bl[-1].fim == pytest.approx(2.6)
 
 
 def test_pedaco_que_nao_casa_fica_entre_vizinhos():
@@ -104,7 +105,7 @@ def test_origem_nao_casa_usa_proporcional():
     for pal in (_seg_believe().palavras, []):
         seg = Segmento("I can't believe he did that.", 10.0, 12.0, pal)
         bl = lg.alinhar_pedacos(seg, [("abc", "nada a ver"), ("abcdefghi", "outra coisa")], 10.0, 30.0)
-        assert bl[0].ini == pytest.approx(0.0) and bl[-1].fim == pytest.approx(2.0)
+        assert bl[0].ini == pytest.approx(0.0) and bl[-1].fim == pytest.approx(2.6)
         assert 0.3 < bl[1].ini < 1.0  # proporcional ao tamanho do texto
         _crescentes(bl, 30.0)
 
@@ -113,7 +114,7 @@ def test_segmento_de_uma_palavra_com_traducao_maior():
     seg = Segmento("Wow", 10.0, 10.4, [Palavra("Wow", 10.0, 10.4)])
     bl = lg.alinhar_pedacos(seg, [("Caramba, que coisa", "Wow"), ("mais louca", "Wow")], 10.0, 30.0)
     assert len(bl) >= 2
-    assert bl[0].ini == pytest.approx(0.0) and bl[-1].fim <= 0.4 + 1e-9
+    assert bl[0].ini == pytest.approx(0.0) and bl[-1].fim <= 0.4 + lg.SOBRA_FINAL + 1e-9
     _crescentes(bl, 30.0)
 
 
@@ -124,7 +125,7 @@ def test_limite_de_palavras():
     assert len(bl) == 2 and all(len(b.texto.split()) <= 3 for b in bl)
     assert " ".join(b.texto for b in bl) == "isso foi muito louco mesmo"
     assert all(sum(len(w) for w in b.texto.split()) <= lg.LETRAS_POR_BLOCO for b in bl)
-    assert bl[0].ini == pytest.approx(0.0) and bl[-1].fim == pytest.approx(2.0)
+    assert bl[0].ini == pytest.approx(0.0) and bl[-1].fim == pytest.approx(2.6)
     _crescentes(bl, 30.0)
 
 
@@ -138,8 +139,8 @@ def test_traduzido():
     f = Falso([_resp([[("Olá, meu amigo", "Hello there my friend")], [("Isso é loucura", "This is wild")]])])
     bl = lg.blocos_do_corte(_momento(), _t_en(), "pt", _cfg(), cliente=f)
     assert [b.texto for b in bl] == ["Olá meu amigo", "Isso é loucura"]
-    assert (bl[0].ini, bl[0].fim) == (0.0, 2.0)
-    assert (bl[1].ini, bl[1].fim) == (2.5, 4.0)
+    assert (bl[0].ini, bl[0].fim) == (0.0, 2.5)  # sobra até o próximo segmento
+    assert (bl[1].ini, bl[1].fim) == (2.5, 4.6)
     assert len(f.chamadas) == 1
     _crescentes(bl, 30.0)
 
@@ -212,7 +213,7 @@ def test_pedaco_que_comeca_antes_do_corte_redistribui_palavras():
     t = Transcricao("en", [Segmento("one two three", 9.5, 10.5, [])])
     f = Falso([_resp([[("um dois três", "one two three")]])])
     bl = lg.blocos_do_corte(_momento(), t, "pt", _cfg(), cliente=f)
-    assert len(bl) == 1 and bl[0].ini == 0.0 and bl[0].fim == pytest.approx(0.5)
+    assert len(bl) == 1 and bl[0].ini == 0.0 and bl[0].fim == pytest.approx(0.5 + lg.SOBRA_FINAL)
     inis = [p.ini for p in bl[0].palavras]
     assert inis[0] == 0.0 and all(b - a > 0.05 for a, b in zip(inis, inis[1:])) and inis[-1] < 0.5
 
@@ -221,3 +222,50 @@ def test_prompt_ordem_enrolacao_e_emoji():
     texto = lg._prompt_traducao("en", "pt", 3)
     assert "dentro do pedaço" in texto and "sem emoji" in texto
     assert "enrolação" in texto and "origem do pedaço vizinho" in texto
+
+
+def test_ultimo_pedaco_fica_um_pouco_depois_da_fala():
+    t = Transcricao("en", [Segmento("I won", 10.0, 11.0, [Palavra("I", 10.0, 10.3), Palavra("won", 10.3, 11.0)]),
+                           Segmento("Yes", 14.0, 15.0, [Palavra("Yes", 14.0, 15.0)])])
+    f = Falso([_resp([[("Eu ganhei", "I won")], [("Sim", "Yes")]])])
+    bl = lg.blocos_do_corte(_momento(), t, "pt", _cfg(), cliente=f)
+    assert bl[0].fim == pytest.approx(1.0 + lg.SOBRA_FINAL) and bl[1].ini == pytest.approx(4.0)
+    _crescentes(bl, 30.0)
+
+
+def test_pedaco_curto_tem_tempo_minimo_na_tela():
+    seg = Segmento("Wow", 10.0, 10.25, [Palavra("Wow", 10.0, 10.25)])
+    bl = lg.alinhar_pedacos(seg, [("isso foi muito louco mesmo", "Wow")], 10.0, 30.0)
+    assert len(bl) == 2 and all(b.fim - b.ini >= lg.MIN_TELA - 1e-9 for b in bl)
+    _crescentes(bl, 30.0)
+    seg = Segmento("Oh wow man", 10.0, 11.0, [Palavra("Oh", 10.0, 10.25), Palavra("wow", 10.5, 10.6),
+                                              Palavra("man", 10.6, 11.0)])
+    bl = lg.alinhar_pedacos(seg, [("Nossa, que isso", "Oh"), ("cara", "wow"), ("mano", "man")], 10.0, 30.0)
+    assert bl[0].fim - bl[0].ini >= lg.MIN_TELA - 1e-9  # usa o vão até o próximo
+    assert bl[1].ini == pytest.approx(0.5) and bl[1].fim == pytest.approx(0.6)  # sem vão: fica como está
+    _crescentes(bl, 30.0)
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 5])
+def test_prompt_exemplo_respeita_limite(n):
+    import json
+    texto = lg._prompt_traducao("en", "pt", n)
+    assert ("no máximo 1 palavra e" in texto) if n == 1 else (f"no máximo {n} palavras e" in texto)
+    assert "1 palavras" not in texto and "(3 palavras por pedaço)" not in texto
+    linha = next(x for x in texto.splitlines() if x.startswith("Pedaços: "))
+    pedacos = json.loads(linha.removeprefix("Pedaços: "))
+    assert all(len(p["pt"].split()) <= n for p in pedacos)
+    assert all(sum(len(w) for w in p["pt"].split()) <= lg.LETRAS_POR_BLOCO for p in pedacos)
+    outro = lg._prompt_traducao("pt", "en", n)
+    linha = next(x for x in outro.splitlines() if x.startswith("Pedaços: "))
+    assert all(len(p["pt"].split()) <= n for p in json.loads(linha.removeprefix("Pedaços: ")))
+
+
+def test_lingua_desconhecida_nao_traduz():
+    f = Falso([])
+    pal = [Palavra("oi", 10.0, 10.3), Palavra("gente", 10.3, 10.8)]
+    for lingua in ("", None):
+        t = Transcricao(lingua, [Segmento("oi gente", 10.0, 11.0, pal)])
+        bl = lg.blocos_do_corte(_momento(), t, "pt", _cfg(), cliente=f)
+        assert [b.texto for b in bl] == ["oi gente"] and f.chamadas == []
+    assert lg.traduz("en", "pt") and not lg.traduz("", "pt") and not lg.traduz("pt-BR", "pt")
