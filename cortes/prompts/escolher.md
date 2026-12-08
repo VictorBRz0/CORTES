@@ -27,9 +27,9 @@ As marcas mostram onde olhar. Quem decide é a leitura: um grito sem contexto n�
 - **História curta:** começo, meio e final em menos de um minuto.
 - **Com o chat:** uma doação, uma pergunta ou uma provocação que rende resposta boa.
 
-## As quatro perguntas
+## As perguntas
 
-Um momento só entra se as quatro respostas forem sim.
+Um momento só entra se todas as respostas forem sim.
 
 1. **Quem nunca viu o vídeo entende em três segundos?** Se precisa de "como eu falei antes", fica fora.
 2. **Começa na frase que arma a cena?** Não em "então", "aí", "tipo", nem no meio de um raciocínio. Volte até a frase que apresenta o assunto.
@@ -46,7 +46,7 @@ Entre 20 e 45 segundos é o melhor. Menos de 15 não dá tempo de entender. Mais
 
 ## A nota, de 0 a 100
 
-Para cada candidato, nesta ordem: primeiro escreva o motivo, depois responda as quatro perguntas (sim ou não), e só então dê os pontos de cada critério. A nota é a soma dos pontos, calculada pelo sistema:
+Para cada candidato, nesta ordem: primeiro escreva o motivo, depois responda as perguntas (sim ou não), e só então dê os pontos de cada critério. A nota é a soma dos pontos, calculada pelo sistema:
 
 | Campo | Vale até | O quê |
 |---|---|---|
@@ -56,7 +56,7 @@ Para cada candidato, nesta ordem: primeiro escreva o motivo, depois responda as 
 | `marca` | 10 | Tem marca de volume ou de chat nas linhas do corte |
 | `compartilhavel` | 10 | Dá vontade de comentar ou mandar para alguém |
 
-Seja duro. Num vídeo de quatro horas, a maioria das janelas não tem nada acima de 70. Nota alta para tudo estraga a escolha. Só momentos com nota 60 ou mais serão usados, e um "não" em qualquer das quatro perguntas tira o momento; não infle os pontos para passar. Em cada trecho, devolva de zero a três candidatos. Zero é uma resposta normal: se nada presta, devolva a lista vazia.
+Seja duro. Num vídeo de quatro horas, a maioria das janelas não tem nada acima de 70. Nota alta para tudo estraga a escolha. Só momentos com nota 60 ou mais serão usados, e um "não" em qualquer pergunta tira o momento; não infle os pontos para passar. Em cada trecho, devolva de zero a três candidatos. Zero é uma resposta normal: se nada presta, devolva a lista vazia.
 
 Para calibrar:
 
@@ -68,7 +68,9 @@ Para calibrar:
 
 Escreva gancho, título e post em {{LINGUA_SAIDA}}, mesmo quando a fala estiver em outra língua.
 
-Só o que é dito no trecho: nenhum fato, número, nome ou acontecimento que não esteja nas linhas do próprio corte. Nada inventado.
+Só o que é dito no trecho: nenhum fato, número, nome ou acontecimento que não esteja nas linhas do próprio corte (o papel da pessoa e o nome do canal podem vir dos dados do vídeo). Nada inventado.
+
+{{REGRA_PAPEL_TEXTOS}}
 
 - **Gancho:** o texto que aparece no topo da tela nos três primeiros segundos. No máximo 7 palavras, em MAIÚSCULAS, no máximo 1 emoji. Desperta a curiosidade e não entrega o final: quem lê precisa querer ver o que acontece.
 - **Título:** o que fica no corte depois do gancho. Até 45 caracteres. Diz quem e o que acontece, sem entregar o final.

@@ -10,9 +10,9 @@ Este vídeo está em {{LINGUA_ORIGEM}} e o corte vai sair legendado em {{LINGUA_
 
 **Vale mais:** reação, briga, história, opinião forte, dinheiro, choque e coisa absurda. Isso se entende pela cara, pelo tom e pela legenda, sem conhecer a pessoa.
 
-Aqui a quinta pergunta pesa como as outras quatro: um não em `funciona_traduzido` tira o momento.
+Aqui `funciona_traduzido` pesa como as outras perguntas: um não tira o momento.
 
-**Gancho e título apresentam a pessoa pelo papel** quando ela não é conhecida no Brasil: "BILIONÁRIO REVELA…", "PODCASTER AMERICANO…", "STREAMER GRINGO…". O nome sozinho de um desconhecido não prende ninguém. Se a pessoa é famosa no Brasil (Elon Musk, Neymar, MrBeast) e o nome aparece na fala ou nos dados do vídeo, pode usar o nome. O papel vem do que está no trecho ou nos dados do vídeo acima (canal, título), nunca inventado: se não der para saber se ele é bilionário, médico ou atleta, não diga; na dúvida, "GRINGO" serve. O post, quando precisar, explica em uma frase quem é a pessoa, com o mesmo cuidado de não inventar.
+**Gancho e título apresentam a pessoa pelo papel** quando ela não é conhecida no Brasil: "BILIONÁRIO REVELA…", "PODCASTER GRINGO…", "STREAMER GRINGO…". Nacionalidade só se for dita ou estiver nos dados do vídeo; inglês não quer dizer americano. O nome sozinho de um desconhecido não prende ninguém. Se a pessoa é famosa no Brasil (Elon Musk, Neymar, MrBeast) e o nome aparece na fala ou nos dados do vídeo, pode usar o nome. O papel vem do que está no trecho ou nos dados do vídeo acima (canal, título), nunca inventado: se não der para saber se ele é bilionário, médico ou atleta, não diga; na dúvida, "GRINGO" serve. O post, quando precisar, explica em uma frase quem é a pessoa, com o mesmo cuidado de não inventar.
 
 Para calibrar:
 

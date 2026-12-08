@@ -220,7 +220,8 @@ def test_erro_de_rede_vira_erro_escolha():
 
 def test_prompt_vai_no_pacote():
     texto = e._modelo_prompt()
-    assert "Seja duro" in texto and "quatro perguntas" in texto
+    assert "Seja duro" in texto and "## As perguntas" in texto
+    assert "quatro perguntas" not in texto and "quinta pergunta" not in e._secao_estrangeiro()
 
 
 def test_nota_e_a_soma_calculada_aqui():
@@ -311,6 +312,16 @@ def test_prompt_secao_gringo():
     assert "pelo papel" not in mesma and "BILIONÁRIO" not in mesma
     assert "{{" not in gringo and "{{" not in mesma
     assert "funciona_traduzido" in mesma  # mesma língua: o modelo é avisado para responder sim
+    # exceção à regra "só o que é dito no trecho", nos dois casos
+    excecao = "(o papel da pessoa e o nome do canal podem vir dos dados do vídeo)"
+    assert excecao in gringo and excecao in mesma
+    # lembrete da regra do papel dentro de "Os textos de cada corte", só em gringo
+    textos_g = gringo[gringo.index("## Os textos de cada corte"):]
+    textos_m = mesma[mesma.index("## Os textos de cada corte"):]
+    assert "siga a regra do papel" in textos_g and "siga a regra do papel" not in textos_m
+    # nacionalidade não é inventada
+    assert "AMERICANO" not in gringo and "PODCASTER GRINGO" in gringo
+    assert "inglês não quer dizer americano" in gringo
 
 
 def test_correcao_em_gringo_pede_pessoa_pelo_papel():
@@ -320,7 +331,10 @@ def test_correcao_em_gringo_pede_pessoa_pelo_papel():
         _resp("corrigir_textos", {"gancho": "ELE NÃO ACREDITOU", "titulo": "t", "post": "p",
                                   "hashtags": ["a", "b", "c", "d"]}),
     ], t=_transcricao(lingua="en"))
-    assert "pelo papel" in falso.chamadas[1]["messages"][0]["content"]
+    pedido = falso.chamadas[1]["messages"][0]["content"]
+    assert "pelo papel" in pedido
+    assert "(o papel da pessoa e o nome do canal podem vir dos dados do vídeo)" in pedido
+    assert "inglês não quer dizer americano" in pedido and "AMERICANO" not in pedido
 
 
 def test_correcao_mesma_lingua_sem_regra_gringo():

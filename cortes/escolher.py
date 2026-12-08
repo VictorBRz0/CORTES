@@ -123,16 +123,23 @@ def _secao_estrangeiro() -> str:
 REGRA_PAPEL = (
     "A fala está em outra língua e o corte vai legendado para o público brasileiro: no gancho e "
     "no título, apresente a pessoa pelo papel quando ela não é conhecida no Brasil (\"BILIONÁRIO "
-    "REVELA…\", \"PODCASTER AMERICANO…\", \"STREAMER GRINGO…\"), com um papel tirado da fala ou "
-    "dos dados do vídeo, nunca inventado; se ela é famosa no Brasil, pode usar o nome. Quando "
-    "precisar, o post explica em uma frase quem é a pessoa.")
+    "REVELA…\", \"PODCASTER GRINGO…\", \"STREAMER GRINGO…\"), com um papel tirado da fala ou "
+    "dos dados do vídeo, nunca inventado (o papel da pessoa e o nome do canal podem vir dos dados "
+    "do vídeo); nacionalidade só se for dita ou estiver nos dados do vídeo, e inglês não quer dizer "
+    "americano. Se ela é famosa no Brasil, pode usar o nome. Quando precisar, o post explica em "
+    "uma frase quem é a pessoa.")
+
+REGRA_PAPEL_TEXTOS = (
+    "A fala está em outra língua: no gancho e no título, siga a regra do papel da seção \"Quando a "
+    "fala está em outra língua\" (apresente a pessoa pelo papel quando ela não é conhecida no Brasil).")
 
 
 def montar_prompt(info: dict, lingua_origem: str, lingua_saida: str) -> str:
     canal = info.get("canal") or info.get("uploader") or info.get("channel") or "desconhecido"
-    secao = _secao_estrangeiro() if _estrangeiro(lingua_origem, lingua_saida) else ""
+    estrangeiro = _estrangeiro(lingua_origem, lingua_saida)
     trocas = {
-        "{{SECAO_ESTRANGEIRO}}": secao,
+        "{{SECAO_ESTRANGEIRO}}": _secao_estrangeiro() if estrangeiro else "",
+        "{{REGRA_PAPEL_TEXTOS}}": REGRA_PAPEL_TEXTOS if estrangeiro else "",
         "{{CANAL}}": str(canal),
         "{{TITULO_VIDEO}}": str(info.get("titulo") or info.get("title") or "desconhecido"),
         "{{LINGUA_ORIGEM}}": _nome_lingua(lingua_origem),
