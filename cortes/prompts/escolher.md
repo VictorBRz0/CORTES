@@ -36,6 +36,10 @@ Um momento só entra se as quatro respostas forem sim.
 3. **Termina no ponto alto?** A risada, o grito, a frase de efeito. O corte acaba ali, sem a explicação que vem depois.
 4. **É uma ideia só?** Dois assuntos são dois cortes, ou nenhum.
 
+Responda também `funciona_traduzido` (funciona traduzido para quem não conhece a pessoa?). Essa pergunta só vale quando a fala está em outra língua; quando a fala já está em {{LINGUA_SAIDA}}, responda sim.
+
+{{SECAO_ESTRANGEIRO}}
+
 ## O tamanho
 
 Entre 20 e 45 segundos é o melhor. Menos de 15 não dá tempo de entender. Mais de 60 só quando é uma história que não dá para cortar — e mesmo assim o corte final terá no máximo 60 segundos, então escolha um fim que funcione dentro disso.

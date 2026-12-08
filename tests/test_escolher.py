@@ -39,7 +39,7 @@ def _cand(ini, fim, nota, gancho="ELE NÃO ACREDITOU NO MAPA", titulo="Gaules v�
         resto -= pontos[campo]
     d = {"inicio": ini, "fim": fim, "tipo": "primeira reação", "motivo": "espanto de verdade",
          "entende_em_3s": True, "comeca_na_frase_que_arma": True,
-         "termina_no_ponto_alto": True, "uma_ideia_so": True, **pontos,
+         "termina_no_ponto_alto": True, "uma_ideia_so": True, "funciona_traduzido": True, **pontos,
          "titulo": titulo, "gancho": gancho, "post": post, "hashtags": list(hashtags)}
     d.update(extra)
     return d
@@ -276,3 +276,58 @@ def test_prompt_usa_canal_e_titulo_de_baixar_info():
     texto = e.montar_prompt({"canal": "Casimiro", "titulo": "LIVE DO CAZÉ"}, "pt", "pt")
     assert "Casimiro" in texto and "LIVE DO CAZÉ" in texto
     assert "desconhecido" not in texto
+
+
+def test_funciona_traduzido_false_descarta_em_gringo():
+    c = _cand("00:01:40", "00:02:10", 90, funciona_traduzido=False)
+    r, _ = _rodar([_janela(c)], lingua_saida="pt", t=_transcricao(lingua="en"))
+    assert r == ([], [])
+
+
+def test_funciona_traduzido_false_descarta_com_codigo_regional():
+    c = _cand("00:01:40", "00:02:10", 90, funciona_traduzido=False)
+    r, _ = _rodar([_janela(c)], lingua_saida="pt-BR", t=_transcricao(lingua="EN"))
+    assert r == ([], [])
+
+
+def test_funciona_traduzido_ignorado_mesma_lingua():
+    c = _cand("00:01:40", "00:02:10", 90, funciona_traduzido=False)
+    (mant, _), _ = _rodar([_janela(c)], lingua_saida="pt-BR", t=_transcricao(lingua="pt"))
+    assert [m.nota for m in mant] == [90]
+
+
+def test_funciona_traduzido_e_obrigatorio_no_esquema():
+    item = e.FERRAMENTA_MOMENTOS["input_schema"]["properties"]["momentos"]["items"]
+    assert "funciona_traduzido" in item["required"]
+    assert item["properties"]["funciona_traduzido"]["type"] == "boolean"
+
+
+def test_prompt_secao_gringo():
+    gringo = e.montar_prompt(INFO, "en", "pt")
+    mesma = e.montar_prompt(INFO, "pt", "pt")
+    assert "Quando a fala está em outra língua" in gringo
+    assert "pelo papel" in gringo and "BILIONÁRIO" in gringo and "trocadilho" in gringo
+    assert "Quando a fala está em outra língua" not in mesma
+    assert "pelo papel" not in mesma and "BILIONÁRIO" not in mesma
+    assert "{{" not in gringo and "{{" not in mesma
+    assert "funciona_traduzido" in mesma  # mesma língua: o modelo é avisado para responder sim
+
+
+def test_correcao_em_gringo_pede_pessoa_pelo_papel():
+    longo = "ELE NÃO ACREDITOU QUANDO VIU O MAPA NOVO SE ABRIR"
+    _, falso = _rodar([
+        _janela(_cand("00:01:40", "00:02:10", 80, gancho=longo)),
+        _resp("corrigir_textos", {"gancho": "ELE NÃO ACREDITOU", "titulo": "t", "post": "p",
+                                  "hashtags": ["a", "b", "c", "d"]}),
+    ], t=_transcricao(lingua="en"))
+    assert "pelo papel" in falso.chamadas[1]["messages"][0]["content"]
+
+
+def test_correcao_mesma_lingua_sem_regra_gringo():
+    longo = "ELE NÃO ACREDITOU QUANDO VIU O MAPA NOVO SE ABRIR"
+    _, falso = _rodar([
+        _janela(_cand("00:01:40", "00:02:10", 80, gancho=longo)),
+        _resp("corrigir_textos", {"gancho": "ELE NÃO ACREDITOU", "titulo": "t", "post": "p",
+                                  "hashtags": ["a", "b", "c", "d"]}),
+    ])
+    assert "pelo papel" not in falso.chamadas[1]["messages"][0]["content"]

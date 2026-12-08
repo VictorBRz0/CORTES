@@ -31,7 +31,9 @@ PERGUNTAS = {
     "comeca_na_frase_que_arma": "Começa na frase que arma a cena (não em 'então', 'aí', 'tipo')?",
     "termina_no_ponto_alto": "Termina no ponto alto, sem a explicação que vem depois?",
     "uma_ideia_so": "É uma ideia só?",
+    "funciona_traduzido": "Funciona traduzido para quem não conhece a pessoa?",
 }
+_SO_GRINGO = {"funciona_traduzido"}  # perguntas que só eliminam quando a fala está em outra língua
 PONTOS = {  # campo: (máximo, critério) — a nota é a soma, calculada aqui
     "pontos_3s": (30, "Os três primeiros segundos prendem."),
     "sozinho": (25, "Se sustenta sozinho."),
@@ -104,18 +106,42 @@ def _nome_lingua(codigo: str) -> str:
     return _LINGUAS.get((codigo or "").lower(), codigo or "desconhecida")
 
 
+def _lingua2(codigo: str | None) -> str:
+    return (codigo or "").strip().lower()[:2]
+
+
+def _estrangeiro(lingua_origem: str | None, lingua_saida: str | None) -> bool:
+    """A fala está numa língua diferente da saída? Língua desconhecida conta como a mesma."""
+    origem, saida = _lingua2(lingua_origem), _lingua2(lingua_saida)
+    return bool(origem and saida and origem != saida)
+
+
+def _secao_estrangeiro() -> str:
+    return resources.files("cortes").joinpath("prompts/escolher_estrangeiro.md").read_text(encoding="utf-8")
+
+
+REGRA_PAPEL = (
+    "A fala está em outra língua e o corte vai legendado para o público brasileiro: no gancho e "
+    "no título, apresente a pessoa pelo papel quando ela não é conhecida no Brasil (\"BILIONÁRIO "
+    "REVELA…\", \"PODCASTER AMERICANO…\", \"STREAMER GRINGO…\"), com um papel tirado da fala ou "
+    "dos dados do vídeo, nunca inventado; se ela é famosa no Brasil, pode usar o nome. Quando "
+    "precisar, o post explica em uma frase quem é a pessoa.")
+
+
 def montar_prompt(info: dict, lingua_origem: str, lingua_saida: str) -> str:
     canal = info.get("canal") or info.get("uploader") or info.get("channel") or "desconhecido"
+    secao = _secao_estrangeiro() if _estrangeiro(lingua_origem, lingua_saida) else ""
     trocas = {
+        "{{SECAO_ESTRANGEIRO}}": secao,
         "{{CANAL}}": str(canal),
         "{{TITULO_VIDEO}}": str(info.get("titulo") or info.get("title") or "desconhecido"),
         "{{LINGUA_ORIGEM}}": _nome_lingua(lingua_origem),
         "{{LINGUA_SAIDA}}": _nome_lingua(lingua_saida),
     }
     texto = _modelo_prompt()
-    for chave, valor in trocas.items():
+    for chave, valor in trocas.items():  # a seção vem primeiro: ela também usa {{LINGUA_SAIDA}}
         texto = texto.replace(chave, valor)
-    return texto
+    return re.sub(r"\n{3,}", "\n\n", texto)
 
 
 # ---------------------------------------------------------------- tempos
@@ -337,14 +363,17 @@ def _tem_marca(janela: str, ini: float, fim: float) -> bool:
     return any(ini <= _segundos(r[0]) <= fim for r in _LINHA_MARCADA.findall(janela))
 
 
-def _candidato(d: dict, janela: str) -> Momento | None:
-    """Candidato da IA → Momento; None se faltar campo ou alguma das quatro perguntas for não.
+def _candidato(d: dict, janela: str, estrangeiro: bool = False) -> Momento | None:
+    """Candidato da IA → Momento; None se faltar campo ou alguma pergunta for não.
+
+    `funciona_traduzido` só elimina quando a fala está em outra língua (`estrangeiro`); com a
+    mesma língua, um "não" do modelo é ignorado.
 
     A nota é a soma dos pontos por critério (limitados ao máximo de cada um), calculada aqui;
     os pontos de marca só contam se as linhas do corte tiverem ALTO ou CHAT na janela.
     """
     try:
-        if not all(d[k] is True for k in PERGUNTAS):
+        if not all(d[k] is True for k in PERGUNTAS if estrangeiro or k not in _SO_GRINGO):
             return None
         ini, fim = _segundos(d["inicio"]), _segundos(d["fim"])
         pontos = {k: max(0.0, min(float(mx), float(d[k]))) for k, (mx, _) in PONTOS.items()}
@@ -364,13 +393,14 @@ def _trecho(t: Transcricao, m: Momento) -> str:
 
 
 def _corrigir(m: Momento, problemas: list[str], t: Transcricao, cliente, cfg: Config,
-              sistema: list[dict]) -> Momento:
+              sistema: list[dict], estrangeiro: bool = False) -> Momento:
     pedido = (
         "Os textos deste corte precisam ser refeitos:\n- " + "\n- ".join(problemas)
         + f"\n\nFala do corte (só isto entra no vídeo):\n{_trecho(t, m)}\n\nTextos atuais:\n"
         f"gancho: {m.gancho}\ntítulo: {m.titulo}\npost: {m.post}\nhashtags: {', '.join(m.hashtags)}\n\n"
         "Reescreva dentro dos limites, mantendo as mesmas regras e só com o que é dito nesta fala, "
         "e responda chamando a ferramenta `corrigir_textos`."
+        + (f"\n\n{REGRA_PAPEL}" if estrangeiro else "")
     )
     d = _pedir_ferramenta(cliente, cfg, sistema, pedido, "corrigir_textos")
     if not d:
@@ -390,6 +420,7 @@ def escolher(janelas: list[str], t: Transcricao, info: dict, cfg: Config, lingua
         cliente = anthropic.Anthropic(api_key=cfg.anthropic_key)
     sistema = [{"type": "text", "text": montar_prompt(info, t.lingua, lingua_saida),
                 "cache_control": {"type": "ephemeral"}}]
+    estrangeiro = _estrangeiro(t.lingua, lingua_saida)
 
     candidatos: list[tuple[Momento, bool]] = []  # (momento, encurtado pelas regras de duração)
     falhas = 0
@@ -401,7 +432,7 @@ def escolher(janelas: list[str], t: Transcricao, info: dict, cfg: Config, lingua
             falhas += 1
             continue
         for bruto in d["momentos"]:
-            m = _candidato(bruto, janela) if isinstance(bruto, dict) else None
+            m = _candidato(bruto, janela, estrangeiro) if isinstance(bruto, dict) else None
             if m is None or m.nota < NOTA_MINIMA:
                 continue
             rotulado = _resolver_rotulos(m, t)
@@ -427,7 +458,7 @@ def escolher(janelas: list[str], t: Transcricao, info: dict, cfg: Config, lingua
             problemas.insert(0, "o corte ficou mais curto que o trecho escolhido: gancho, título e "
                                 "post precisam falar só do que está na fala abaixo")
         if problemas:
-            m = _corrigir(m, problemas, t, cliente, cfg, sistema)
+            m = _corrigir(m, problemas, t, cliente, cfg, sistema, estrangeiro)
             if validar_textos(m):
                 m = _cortar_no_limite(m, canal)
         finais.append(dataclasses.replace(m, n=i))
