@@ -58,7 +58,7 @@ def test_info_ok_grava_json_e_cookies(monkeypatch, tmp_path):
          "extractor_key": "Youtube", "language": "pt-BR", "is_live": False}
     chamadas = _runner(monkeypatch, lambda a: _ok(json.dumps(d)))
     info = baixar.baixar_info("https://y/abc", tmp_path, cookies="chrome")
-    assert info["id"] == "abc" and info["canal"] == "C" and info["lingua"] == "pt"
+    assert info["id"] == "abc" and info["canal"] == "C" and info["lingua"] == "pt-br"
     assert json.loads((tmp_path / "info.json").read_text(encoding="utf-8"))["titulo"] == "T"
     assert "--cookies-from-browser" in chamadas[0] and "chrome" in chamadas[0]
 
@@ -407,3 +407,9 @@ def test_trecho_que_falha_apaga_o_parcial(monkeypatch, tmp_path, estoura_tempo):
             baixar.baixar_trecho({"link": "l"}, tmp_path, 6, 100.0, 130.0)
         assert not destino.exists()
     assert len(chamadas) == 2
+
+
+@pytest.mark.parametrize("do_site,esperado", [("fil", "fil"), (" pt-BR ", "pt-br"), ("und", "und"), ("  ", None)])
+def test_info_passa_o_codigo_de_lingua_inteiro(monkeypatch, tmp_path, do_site, esperado):
+    _runner(monkeypatch, lambda a: _ok(json.dumps({"id": "x", "language": do_site})))
+    assert baixar.baixar_info("https://y/x", tmp_path)["lingua"] == esperado

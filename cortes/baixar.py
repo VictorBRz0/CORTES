@@ -125,7 +125,7 @@ def baixar_info(link: str, pasta: Path, cookies: str | None = None) -> dict:
         raise ErroDownload("A live acabou agora e o replay ainda está sendo processado. Tente de novo mais tarde.")
     info = {"id": d.get("id"), "titulo": d.get("title"), "canal": d.get("channel") or d.get("uploader"),
             "duracao": d.get("duration"), "link": d.get("webpage_url") or link, "site": d.get("extractor_key"),
-            "lingua": (d.get("language") or "")[:2] or None, "visualizacoes": d.get("view_count")}
+            "lingua": (d.get("language") or "").strip().lower() or None, "visualizacoes": d.get("view_count")}
     pasta.mkdir(parents=True, exist_ok=True)
     (pasta / "info.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
     return info
