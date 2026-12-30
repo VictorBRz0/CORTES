@@ -19,6 +19,7 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Callable
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -40,6 +41,8 @@ ESTATICOS = Path(__file__).parent / "static"
 RODANDO = ("baixando", "transcrevendo", "escolhendo", "cortando")
 INTERROMPIDO = "Interrompido — clique em tentar de novo."
 NAVEGADORES = ("chrome", "safari", "firefox", "edge", "brave", "opera", "chromium")
+ESPERA_PASTA = 0.1  # s entre uma olhada e outra, quando a pasta de um trabalho da fila está sendo editada
+TOLERANCIA_INI = 0.01  # s: o ini que a página manda ao promover um "quase" pode vir arredondado
 HOSTS = ["127.0.0.1", "localhost"]  # outro Host = página de outro site tentando falar com o programa
 CAMPOS_ESTILO = ("cor_destaque", "tamanho_legenda", "palavras_por_bloco", "maiusculas")
 
@@ -93,6 +96,37 @@ def _arrumar_link(link: str) -> str:
     return link
 
 
+YOUTUBE = ("youtube.com", "m.youtube.com", "music.youtube.com", "youtube-nocookie.com")
+ID_YOUTUBE = re.compile(r"^[\w-]{6,}$")
+CAMINHO_YOUTUBE = re.compile(r"^/(?:live|shorts|embed|v)/([\w-]+)")
+VOD_TWITCH = re.compile(r"^/videos/(\d+)")
+
+
+def _chave_do_video(link: str) -> str:
+    """Chave que é a mesma para todos os links de um vídeo: "youtube:<id>" (youtu.be/ID, watch?v=ID, /live/ID,
+    /shorts/ID, com &t= e outros parâmetros ignorados), "twitch:<id>" (twitch.tv/videos/ID) ou, nos outros
+    casos, o link sem esquema, "www.", query nem fragmento."""
+    partes = urlsplit((link or "").strip())
+    host = (partes.hostname or "").lower()
+    host = host[4:] if host.startswith("www.") else host
+    caminho = partes.path.rstrip("/")
+    if host == "youtu.be":
+        vid = caminho.lstrip("/").split("/")[0]
+        if ID_YOUTUBE.match(vid):
+            return "youtube:" + vid
+    elif host in YOUTUBE:
+        vid = (parse_qs(partes.query).get("v") or [""])[0] if caminho == "/watch" else ""
+        m = CAMINHO_YOUTUBE.match(caminho)
+        vid = vid or (m.group(1) if m else "")
+        if ID_YOUTUBE.match(vid):
+            return "youtube:" + vid
+    elif host in ("twitch.tv", "m.twitch.tv"):
+        m = VOD_TWITCH.match(caminho)
+        if m:
+            return "twitch:" + m.group(1)
+    return host + caminho
+
+
 class Central:
     """Registro de trabalhos + fila + canais já vistos. Thread-safe."""
 
@@ -104,6 +138,7 @@ class Central:
         self.criados: dict[str, float] = {}
         self.fila: queue.Queue[str | None] = queue.Queue()
         self.ocupados: set[str] = set()  # trabalhos com um regerar/promover em andamento
+        self.inicios: dict[str, float] = {}  # quando a rodada atual (ou a última) de cada trabalho começou
         self.info_do_link: dict[str, dict] = {}  # o que /api/estimar leu de cada link (canal, título)
         self.worker: threading.Thread | None = None
         self._carregar()
@@ -123,6 +158,7 @@ class Central:
                 tr.estado, tr.mensagem = "erro", INTERROMPIDO
             self.trabalhos[tr.id] = tr
             self.criados[tr.id] = float(d.get("criado", 0.0))
+            self.inicios[tr.id] = float(d.get("inicio", 0.0))
             if tr.estado == "fila":
                 self.fila.put(tr.id)
 
@@ -131,7 +167,8 @@ class Central:
             dado = [{"id": t.id, "link": t.link, "pasta": str(t.pasta) if t.pasta else None,
                      "quantos": t.quantos, "lingua_saida": t.lingua_saida, "gancho": t.gancho,
                      "cookies": t.cookies, "estado": t.estado, "progresso": t.progresso,
-                     "mensagem": t.mensagem, "criado": self.criados.get(t.id, 0.0)}
+                     "mensagem": t.mensagem, "criado": self.criados.get(t.id, 0.0),
+                     "inicio": self.inicios.get(t.id, 0.0)}
                     for t in self.trabalhos.values()]
             try:
                 _gravar_json(self.casa / "trabalhos.json", dado)
@@ -177,8 +214,22 @@ class Central:
             id_ = self.fila.get()
             if id_ is None:
                 return
-            tr = self.trabalhos.get(id_)
-            if tr is None or tr.estado != "fila":
+            with self.trava:
+                tr = self.trabalhos.get(id_)
+                if tr is None or tr.estado != "fila":
+                    continue
+                if self.sendo_editado(tr):
+                    # Rodar agora mexeria na pasta que um regerar/promover está usando: volta para o fim da
+                    # fila (os outros trabalhos passam na frente) e olha de novo daqui a pouco.
+                    self.fila.put(id_)
+                    esperar = True
+                else:
+                    esperar = False
+                    # Já sai da fila aqui dentro da trava: um regerar que chegue agora vê a pasta em uso.
+                    tr.estado, tr.progresso, tr.mensagem = "baixando", 0.0, "Começando…"
+                    self.inicios[tr.id] = time.time()
+            if esperar:
+                time.sleep(ESPERA_PASTA)
                 continue
             try:
                 cfg = self.obter_config()
@@ -204,8 +255,22 @@ class Central:
             raise Erro(404, "Esse trabalho não existe (talvez a lista tenha sido apagada).")
         return tr
 
-    def pasta_em_uso(self, pasta: Path | None) -> bool:
-        return pasta is not None and any(t.estado in RODANDO and t.pasta == pasta for t in self.trabalhos.values())
+    @staticmethod
+    def _mesma_pasta(a: Trabalho, b: Trabalho) -> bool:
+        """Mesma pasta, ou o mesmo vídeo (por qualquer link): um trabalho novo, sem pasta ou ainda na pasta
+        provisória, vai cair na pasta do vídeo assim que o rodar ler o link."""
+        return (a.id == b.id or (a.pasta is not None and a.pasta == b.pasta)
+                or _chave_do_video(a.link) == _chave_do_video(b.link))
+
+    def pasta_em_uso(self, tr: Trabalho) -> bool:
+        """Algum trabalho rodando agora mexe (ou vai mexer) na pasta deste."""
+        with self.trava:
+            return any(t.estado in RODANDO and self._mesma_pasta(tr, t) for t in self.trabalhos.values())
+
+    def sendo_editado(self, tr: Trabalho) -> bool:
+        """Este trabalho, ou outro da mesma pasta, está com um regerar/promover em andamento."""
+        with self.trava:
+            return any(o in self.trabalhos and self._mesma_pasta(tr, self.trabalhos[o]) for o in self.ocupados)
 
 
 # ---------------------------------------------------------------- respostas
@@ -257,15 +322,34 @@ def _resumo(tr: Trabalho, criado: float, lido: dict | None = None) -> dict:
             "criado": criado}
 
 
-def _detalhe(tr: Trabalho, criado: float, cfg: Config | None, lido: dict | None = None) -> dict:
+def _desta_rodada(caminho: Path, inicio: float) -> bool:
+    """O arquivo foi gravado depois que a rodada começou (inicio=0: rodada de antes desse registro existir).
+    Folga de 2 s: o relógio de alguns discos (HFS+, FAT) grava o horário em passos de 1–2 s."""
+    try:
+        return caminho.stat().st_mtime >= inicio - 2.0
+    except OSError:
+        return False
+
+
+def _detalhe(tr: Trabalho, criado: float, cfg: Config | None, lido: dict | None = None,
+             inicio: float = 0.0) -> dict:
+    """`inicio`: quando a rodada atual começou. Num trabalho que ainda está cortando ou parou com erro,
+    momentos.json e quase.json só valem se foram gravados nesta rodada: a pasta do vídeo pode ter os de uma
+    rodada anterior (de outro trabalho do mesmo vídeo, ou deste mesmo antes de tentar de novo)."""
     d = _resumo(tr, criado, lido)
     d["momentos"], d["quase"], d["pasta"] = [], [], str(tr.pasta) if tr.pasta else None
-    # Antes de cortar, momentos.json pode ser de uma rodada anterior do mesmo vídeo: não mostra.
     if tr.pasta and tr.estado in ("cortando", "pronto", "erro"):
         pasta = Path(tr.pasta)
-        d["momentos"] = [_corte(cfg, pasta, e) for e in _ler_json(pasta / "momentos.json", []) if isinstance(e, dict)]
-        d["quase"] = [{k: q.get(k) for k in ("n", "ini", "fim", "nota", "motivo", "titulo", "gancho")}
-                      for q in _ler_json(pasta / "quase.json", []) if isinstance(q, dict)]
+
+        def vale(nome: str) -> bool:
+            return tr.estado == "pronto" or _desta_rodada(pasta / nome, inicio)
+
+        if vale("momentos.json"):
+            d["momentos"] = [_corte(cfg, pasta, e) for e in _ler_json(pasta / "momentos.json", [])
+                             if isinstance(e, dict)]
+        if vale("quase.json"):
+            d["quase"] = [{k: q.get(k) for k in ("n", "ini", "fim", "nota", "motivo", "titulo", "gancho")}
+                          for q in _ler_json(pasta / "quase.json", []) if isinstance(q, dict)]
     return d
 
 
@@ -371,45 +455,56 @@ def criar_app(obter_config: Callable[[], Config] = carregar_config, casa: Path |
         itens.sort(key=lambda t: central.criados.get(t.id, 0.0), reverse=True)
         return [_resumo(t, central.criados.get(t.id, 0.0), central.info_do_link.get(t.link)) for t in itens]
 
+    def detalhe(tr: Trabalho, cfg: Config | None) -> dict:
+        return _detalhe(tr, central.criados.get(tr.id, 0.0), cfg, central.info_do_link.get(tr.link),
+                        central.inicios.get(tr.id, 0.0))
+
     @app.get("/api/trabalhos/{id_}")
     def ver(id_: str):
-        tr = central.pegar(id_)
-        return _detalhe(tr, central.criados.get(id_, 0.0), cfg_ou_nada(), central.info_do_link.get(tr.link))
+        return detalhe(central.pegar(id_), cfg_ou_nada())
 
     @app.post("/api/trabalhos/{id_}/tentar")
     def tentar(id_: str):
         tr = central.pegar(id_)
-        if tr.estado != "erro":
-            raise Erro(409, "Só dá para tentar de novo um trabalho que parou com erro.")
-        cfg_ou_erro()
-        central.enfileirar(tr)
+        with central.trava:  # conferir e enfileirar juntos: um regerar não pode entrar no meio
+            if tr.estado != "erro":
+                raise Erro(409, "Só dá para tentar de novo um trabalho que parou com erro.")
+            if central.sendo_editado(tr):
+                raise Erro(409, "Estou gerando um corte desse vídeo agora. Espere terminar para tentar de novo.")
+            cfg_ou_erro()
+            central.enfileirar(tr)
         central.iniciar()
         return {"id": tr.id}
 
     @app.delete("/api/trabalhos/{id_}")
     def tirar(id_: str):
         tr = central.pegar(id_)
-        if tr.estado in RODANDO:
-            raise Erro(409, "Esse trabalho está rodando. Espere terminar para tirar da lista.")
-        with central.trava:
+        with central.trava:  # o worker tira da fila com a trava: conferir e tirar juntos
+            if tr.estado in RODANDO:
+                raise Erro(409, "Esse trabalho está rodando. Espere terminar para tirar da lista.")
             tr.estado = "erro"  # se ainda estiver na fila, o worker pula
             central.trabalhos.pop(id_, None)
+            central.inicios.pop(id_, None)
         central.salvar()
         return {"ok": True}
 
     def editar(id_: str, acao: Callable[[Trabalho, Config], Path]) -> dict:
         tr = central.pegar(id_)
         cfg = cfg_ou_erro()
-        if tr.estado != "pronto" and tr.estado != "erro":
-            raise Erro(409, "Espere o trabalho terminar para mexer nos cortes.")
-        if central.pasta_em_uso(tr.pasta):
-            raise Erro(409, "Outro trabalho do mesmo vídeo está rodando agora. Espere ele terminar.")
-        with central.trava:
+        with central.trava:  # conferir e marcar juntos: o worker e o tentar olham `ocupados` com a trava
+            if tr.estado != "pronto" and tr.estado != "erro":
+                raise Erro(409, "Espere o trabalho terminar para mexer nos cortes.")
+            if central.pasta_em_uso(tr):
+                raise Erro(409, "Outro trabalho do mesmo vídeo está rodando agora. Espere ele terminar.")
             if id_ in central.ocupados:
                 raise Erro(409, "Já estou gerando um corte desse trabalho. Espere ele terminar.")
+            if central.sendo_editado(tr):
+                raise Erro(409, "Já estou gerando um corte desse vídeo em outro trabalho. Espere ele terminar.")
             central.ocupados.add(id_)
         try:
             saida = acao(tr, cfg)
+        except Erro:
+            raise
         except ValueError as e:
             raise Erro(400, str(e)) from None
         except ERROS_CONHECIDOS as e:
@@ -420,16 +515,29 @@ def criar_app(obter_config: Callable[[], Config] = carregar_config, casa: Path |
         finally:
             with central.trava:
                 central.ocupados.discard(id_)
-        return {"arquivo": _url(cfg, saida),
-                "trabalho": _detalhe(tr, central.criados.get(id_, 0.0), cfg, central.info_do_link.get(tr.link))}
+        return {"arquivo": _url(cfg, saida), "trabalho": detalhe(tr, cfg)}
 
     @app.post("/api/trabalhos/{id_}/cortes/{n}")
     def regerar_corte(id_: str, n: int, pedido: Regerar):
         return editar(id_, lambda tr, cfg: regerar(tr, n, pedido.mudancas, cfg))
 
     @app.post("/api/trabalhos/{id_}/quase/{k}")
-    def promover_quase(id_: str, k: int):
-        return editar(id_, lambda tr, cfg: promover(tr, k, cfg))
+    def promover_quase(id_: str, k: int, ini: float | None = None):
+        """`ini` (opcional): o início, em segundos, do momento que a página mostrava na posição k. Se a lista
+        mudou desde então (outra aba promoveu um), k aponta para outro momento: recusa em vez de promover."""
+        def conferir_e_promover(tr: Trabalho, cfg: Config) -> Path:
+            if ini is not None:  # já com o trabalho marcado em `ocupados`: ninguém muda quase.json agora
+                quase = _ler_json(Path(tr.pasta) / "quase.json", []) if tr.pasta else []
+                q = quase[k] if isinstance(quase, list) and 0 <= k < len(quase) else None
+                try:
+                    bate = isinstance(q, dict) and abs(float(q.get("ini")) - ini) <= TOLERANCIA_INI
+                except (TypeError, ValueError):
+                    bate = False
+                if not bate:
+                    raise Erro(409, "A lista mudou; recarregue a página.")
+            return promover(tr, k, cfg)
+
+        return editar(id_, conferir_e_promover)
 
     # ---- estimativa
     @app.get("/api/estimar")
