@@ -67,10 +67,17 @@ def volume_por_segundo(arquivo: Path) -> list[float]:
 
 
 def mediana_que_anda(x, meia: int) -> np.ndarray:
+    """Mediana dos `meia` valores antes e depois de cada posição (nas pontas, só os que existem)."""
     x = np.asarray(x, dtype=float)
     n = len(x)
     out = np.zeros(n)
-    for i in range(n):
+    largura = 2 * meia + 1
+    if n >= largura:  # o miolo tem a janela completa: vai de uma vez, em lotes para poupar memória
+        janelas = np.lib.stride_tricks.sliding_window_view(x, largura)
+        for i in range(0, len(janelas), 4096):
+            lote = janelas[i:i + 4096]
+            out[meia + i:meia + i + len(lote)] = np.median(lote, axis=1)
+    for i in [*range(min(meia, n)), *range(max(n - meia, meia), n)]:  # as pontas, uma a uma
         out[i] = np.median(x[max(0, i - meia): i + meia + 1])
     return out
 
@@ -98,7 +105,8 @@ def picos_de_volume(audio: Path) -> list[Pico]:
     picos = []
     for a, b in juntar((sobra >= limite) & falado, 2, 1):
         trecho = sobra[a:b + 1]
-        picos.append(Pico(t=float(a + int(np.argmax(trecho))), tipo="volume", valor=round(float(trecho.max()), 1)))
+        picos.append(Pico(t=float(a + int(np.argmax(trecho))), tipo="volume", valor=round(float(trecho.max()), 1),
+                          ini=float(a), fim=float(b + 1)))
     return picos
 
 
@@ -118,5 +126,6 @@ def picos_de_chat(tempos: list[float]) -> list[Pico]:
     caixas[0] = 0  # o que foi digitado antes da live começar cai no segundo zero
     picos = []
     for a, b in juntar((vezes >= 2.5) & (caixas >= minimo), 1, 1):
-        picos.append(Pico(t=float(a * 10), tipo="chat", valor=round(float(vezes[a:b + 1].max()), 1)))
+        picos.append(Pico(t=float(a * 10), tipo="chat", valor=round(float(vezes[a:b + 1].max()), 1),
+                          ini=float(a * 10), fim=float((b + 1) * 10)))
     return picos

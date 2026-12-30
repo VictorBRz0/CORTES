@@ -4,7 +4,7 @@ import pytest
 
 import numpy as np
 
-from cortes.sinais import picos_de_chat, picos_de_volume, volume_por_segundo
+from cortes.sinais import mediana_que_anda, picos_de_chat, picos_de_volume, volume_por_segundo
 
 TAXA = 16000
 
@@ -76,3 +76,41 @@ def test_volume_atravessa_blocos(tmp_path):
     picos = picos_de_volume(arq)
     assert len(picos) == 1
     assert picos[0].t == 61
+
+
+def _mediana_antiga(x, meia):
+    x = np.asarray(x, dtype=float)
+    return np.array([np.median(x[max(0, i - meia): i + meia + 1]) for i in range(len(x))], dtype=float)
+
+
+@pytest.mark.parametrize("n", [0, 1, 2, 7, 30, 31, 32, 301, 10000])
+@pytest.mark.parametrize("meia", [0, 1, 15, 150])
+def test_mediana_vetorizada_igual_a_antiga(n, meia):
+    x = np.random.default_rng(n + meia).normal(-30, 8, n).round(1)
+    saida = mediana_que_anda(x, meia)
+    assert saida.dtype == float
+    np.testing.assert_array_equal(saida, _mediana_antiga(x, meia))
+
+
+def test_mediana_nao_chama_numpy_uma_vez_por_segundo(monkeypatch):
+    chamadas = []
+    original = np.median
+    monkeypatch.setattr(np, "median", lambda *a, **k: chamadas.append(1) or original(*a, **k))
+    mediana_que_anda(np.zeros(14400), 150)  # live de 4 horas
+    assert len(chamadas) < 400
+
+
+def test_grito_longo_guarda_a_sequencia(tmp_path):
+    x = np.concatenate([_seno(200, -30), _seno(5, -10), _seno(1, -30), _seno(2, -10), _seno(200, -30)])
+    arq = tmp_path / "grito.wav"
+    _wav(arq, x)
+    (pico,) = picos_de_volume(arq)
+    assert (pico.ini, pico.fim) == (200.0, 208.0)
+    assert pico.ini <= pico.t < pico.fim
+
+
+def test_chat_longo_guarda_a_sequencia():
+    tempos = [i * 2.0 for i in range(1000)]
+    tempos += [1000 + i * 0.1 for i in range(300)]  # rajada de 1000 s a 1030 s
+    (pico,) = picos_de_chat(sorted(tempos))
+    assert (pico.t, pico.ini, pico.fim) == (1000.0, 1000.0, 1030.0)

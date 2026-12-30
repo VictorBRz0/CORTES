@@ -15,12 +15,19 @@ def _relogio(s: float) -> str:
     return "%02d:%02d:%02d" % (h, m, seg)
 
 
+def _encosta(p: Pico, ini: float, fim: float, depois: float) -> bool:
+    """A frase (de `ini` a `fim`) encosta na sequência do pico? `depois` é a folga após a frase."""
+    comeco = p.t if p.ini is None else p.ini
+    final = p.t + 1 if p.fim is None else p.fim
+    return comeco <= fim + depois and ini <= final
+
+
 def _marca(ini: float, fim: float, picos: list[Pico]) -> str:
     m = ""
-    v = [p.valor for p in picos if p.tipo == "volume" and ini - 1 <= p.t <= fim + 1]
+    v = [p.valor for p in picos if p.tipo == "volume" and _encosta(p, ini, fim, 1)]
     if v:
-        m += "ALTO+%.0fdB " % max(v)
-    c = [p.valor for p in picos if p.tipo == "chat" and ini - 1 <= p.t <= fim + 10]  # o chat reage depois
+        m += "ALTO+%ddB " % math.floor(max(v) + 0.5)  # meio para cima (%.0f levaria 8,5 para 8)
+    c = [p.valor for p in picos if p.tipo == "chat" and _encosta(p, ini, fim, 10)]  # o chat reage depois
     if c:
         m += "CHAT x%.1f " % max(c)
     return m + "| " if m else ""
