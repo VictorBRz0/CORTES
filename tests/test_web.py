@@ -491,3 +491,66 @@ def test_inicio_da_rodada_sobrevive_ao_reinicio(cfg, casa, falso):
     with TestClient(web.criar_app(obter_config=lambda: cfg), base_url="http://127.0.0.1") as c:
         d = c.get("/api/trabalhos/%s" % a).json()
         assert d["estado"] == "erro" and d["momentos"] == []
+
+
+# ---------------------------------------------------------------- o mesmo vídeo por links diferentes
+
+@pytest.mark.parametrize("link,chave", [
+    ("https://www.youtube.com/watch?v=abc123", "youtube:abc123"),
+    ("https://youtube.com/watch?v=abc123&t=95s", "youtube:abc123"),
+    ("https://www.youtube.com/watch?feature=share&v=abc123&t=1", "youtube:abc123"),
+    ("https://youtu.be/abc123", "youtube:abc123"),
+    ("https://youtu.be/abc123?t=42&si=xyz", "youtube:abc123"),
+    ("https://m.youtube.com/watch?v=abc123", "youtube:abc123"),
+    ("https://www.youtube.com/live/abc123?si=a", "youtube:abc123"),
+    ("https://www.youtube.com/shorts/abc123", "youtube:abc123"),
+    ("https://www.twitch.tv/videos/987654?t=1h2m3s", "twitch:987654"),
+    ("https://twitch.tv/videos/987654", "twitch:987654"),
+    ("https://Kick.com/fulano/videos/x-1?a=b#c", "kick.com/fulano/videos/x-1"),
+])
+def test_chave_do_video(link, chave):
+    assert web._chave_do_video(link) == chave
+
+
+def test_chave_diferencia_videos_diferentes():
+    assert web._chave_do_video("https://youtu.be/abc123") != web._chave_do_video("https://youtu.be/abc124")
+    assert web._chave_do_video("https://www.twitch.tv/videos/1") != web._chave_do_video("https://www.twitch.tv/fulano")
+
+
+@pytest.mark.parametrize("outro_link", ["https://youtu.be/abc123", "https://www.youtube.com/watch?v=abc123&t=95s"])
+def test_worker_espera_mesmo_video_por_outro_link(cliente, falso, segurar, outro_link):
+    a = _novo(cliente)
+    _esperar(cliente, a, ("pronto",))
+    entrou, solta = segurar("regerar")
+    t, resp = segurar.pedir(cliente, "/api/trabalhos/%s/cortes/1" % a, json={"mudancas": {}})
+    assert entrou.wait(5)
+    b = _novo(cliente, link=outro_link)  # ainda sem pasta: só o link diz que é o mesmo vídeo
+    time.sleep(0.3)
+    assert falso["rodados"] == [a]
+    assert cliente.get("/api/trabalhos/%s" % b).json()["estado"] == "fila"
+    solta.set()
+    t.join(5)
+    _esperar(cliente, b, ("pronto",))
+
+
+def test_regerar_recusa_com_outro_link_rodando_em_pasta_provisoria(cliente, falso, cfg):
+    a = _novo(cliente)
+    _esperar(cliente, a, ("pronto",))
+    falso["segurar"] = threading.Event()
+    b = _novo(cliente, link="https://youtu.be/abc123?t=10")
+    _esperar(cliente, b, ("baixando",))
+    central = cliente.app.state.central
+    central.trabalhos[b].pasta = cfg.pasta_saida / "_novos" / b  # ainda na pasta provisória
+    r = cliente.post("/api/trabalhos/%s/cortes/1" % a, json={"mudancas": {}})
+    assert r.status_code == 409 and "mesmo vídeo" in r.json()["erro"]
+    falso["segurar"].set()
+    _esperar(cliente, b, ("pronto",))
+
+
+def test_tirar_limpa_o_inicio(cliente):
+    a = _novo(cliente)
+    _esperar(cliente, a, ("pronto",))
+    central = cliente.app.state.central
+    assert a in central.inicios
+    assert cliente.delete("/api/trabalhos/%s" % a).status_code == 200
+    assert a not in central.inicios and a not in central.trabalhos

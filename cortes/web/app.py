@@ -19,6 +19,7 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Callable
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -93,6 +94,37 @@ def _arrumar_link(link: str) -> str:
     if re.search(r"\s", link):
         raise Erro(422, "O link não pode ter espaços. Cole só o endereço do vídeo.")
     return link
+
+
+YOUTUBE = ("youtube.com", "m.youtube.com", "music.youtube.com", "youtube-nocookie.com")
+ID_YOUTUBE = re.compile(r"^[\w-]{6,}$")
+CAMINHO_YOUTUBE = re.compile(r"^/(?:live|shorts|embed|v)/([\w-]+)")
+VOD_TWITCH = re.compile(r"^/videos/(\d+)")
+
+
+def _chave_do_video(link: str) -> str:
+    """Chave que é a mesma para todos os links de um vídeo: "youtube:<id>" (youtu.be/ID, watch?v=ID, /live/ID,
+    /shorts/ID, com &t= e outros parâmetros ignorados), "twitch:<id>" (twitch.tv/videos/ID) ou, nos outros
+    casos, o link sem esquema, "www.", query nem fragmento."""
+    partes = urlsplit((link or "").strip())
+    host = (partes.hostname or "").lower()
+    host = host[4:] if host.startswith("www.") else host
+    caminho = partes.path.rstrip("/")
+    if host == "youtu.be":
+        vid = caminho.lstrip("/").split("/")[0]
+        if ID_YOUTUBE.match(vid):
+            return "youtube:" + vid
+    elif host in YOUTUBE:
+        vid = (parse_qs(partes.query).get("v") or [""])[0] if caminho == "/watch" else ""
+        m = CAMINHO_YOUTUBE.match(caminho)
+        vid = vid or (m.group(1) if m else "")
+        if ID_YOUTUBE.match(vid):
+            return "youtube:" + vid
+    elif host in ("twitch.tv", "m.twitch.tv"):
+        m = VOD_TWITCH.match(caminho)
+        if m:
+            return "twitch:" + m.group(1)
+    return host + caminho
 
 
 class Central:
@@ -225,8 +257,10 @@ class Central:
 
     @staticmethod
     def _mesma_pasta(a: Trabalho, b: Trabalho) -> bool:
-        """Mesma pasta, ou mesmo link (um trabalho novo ainda não sabe a pasta, mas vai cair na do vídeo)."""
-        return a.id == b.id or a.link == b.link or (a.pasta is not None and a.pasta == b.pasta)
+        """Mesma pasta, ou o mesmo vídeo (por qualquer link): um trabalho novo, sem pasta ou ainda na pasta
+        provisória, vai cair na pasta do vídeo assim que o rodar ler o link."""
+        return (a.id == b.id or (a.pasta is not None and a.pasta == b.pasta)
+                or _chave_do_video(a.link) == _chave_do_video(b.link))
 
     def pasta_em_uso(self, tr: Trabalho) -> bool:
         """Algum trabalho rodando agora mexe (ou vai mexer) na pasta deste."""
@@ -289,9 +323,10 @@ def _resumo(tr: Trabalho, criado: float, lido: dict | None = None) -> dict:
 
 
 def _desta_rodada(caminho: Path, inicio: float) -> bool:
-    """O arquivo foi gravado depois que a rodada começou (inicio=0: rodada de antes desse registro existir)."""
+    """O arquivo foi gravado depois que a rodada começou (inicio=0: rodada de antes desse registro existir).
+    Folga de 2 s: o relógio de alguns discos (HFS+, FAT) grava o horário em passos de 1–2 s."""
     try:
-        return caminho.stat().st_mtime >= inicio
+        return caminho.stat().st_mtime >= inicio - 2.0
     except OSError:
         return False
 
@@ -444,11 +479,12 @@ def criar_app(obter_config: Callable[[], Config] = carregar_config, casa: Path |
     @app.delete("/api/trabalhos/{id_}")
     def tirar(id_: str):
         tr = central.pegar(id_)
-        if tr.estado in RODANDO:
-            raise Erro(409, "Esse trabalho está rodando. Espere terminar para tirar da lista.")
-        with central.trava:
+        with central.trava:  # o worker tira da fila com a trava: conferir e tirar juntos
+            if tr.estado in RODANDO:
+                raise Erro(409, "Esse trabalho está rodando. Espere terminar para tirar da lista.")
             tr.estado = "erro"  # se ainda estiver na fila, o worker pula
             central.trabalhos.pop(id_, None)
+            central.inicios.pop(id_, None)
         central.salvar()
         return {"ok": True}
 
