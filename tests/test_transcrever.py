@@ -1,3 +1,4 @@
+import hashlib
 import json
 import shutil
 import subprocess
@@ -355,7 +356,8 @@ def test_corpo_compactado_corrompido_vira_erro(monkeypatch, tmp_path):
 
 def test_pedaco_guardado_invalido_e_pedido_de_novo(monkeypatch, tmp_path):
     a = _um_pedaco(monkeypatch, tmp_path)
-    chave = {"transcritor": "groq", "lingua": "", "deslocamento": 0.0, "bytes": a.stat().st_size}
+    chave = {"transcritor": "groq", "lingua": "", "deslocamento": 0.0,
+             "sha256": hashlib.sha256(a.read_bytes()).hexdigest()}
     a.with_suffix(".json").write_text(
         json.dumps({"chave": chave, "resposta": {"segments": [{"text": "a"}]}}), encoding="utf-8")
     r = t.transcrever(a, tmp_path, _cfg(),
@@ -514,3 +516,77 @@ def test_nova_rodada_com_divisao_de_10_min_nao_recodifica(monkeypatch, tmp_path)
     t.transcrever(src, tmp_path, _cfg(), cliente=_cliente(nao_chamar))
     assert feitas == []
     assert (pasta / "pedaco_000.json").exists()
+
+
+@pytest.mark.parametrize("entrada,codigo", [
+    ("pt-BR", "pt"), ("en-US", "en"), ("zh_Hans", "zh"), ("fil", "tl"), ("haw", "haw"),
+    ("yue", "yue"), ("yue-HK", "yue"), ("Cantonese", "yue"), ("thai", "th"),
+    ("vietnamese", "vi"), ("nb", "no"), ("jv", "jw"),
+    ("und", None), ("zxx", None), ("mul", None), ("xx", None), ("klingon", None),
+    ("", None), (None, None),
+])
+def test_codigo_lingua(entrada, codigo):
+    assert t._codigo_lingua(entrada) == codigo
+
+
+def test_conjunto_de_linguas_do_whisper():
+    assert len(t._LINGUAS_WHISPER) == 100
+    assert all(t._codigo_lingua(c) == c for c in t._LINGUAS_WHISPER)
+    assert all(t._codigo_lingua(n) == c for c, n in t._LINGUAS_WHISPER.items())
+
+
+@pytest.mark.parametrize("entrada", ["haw", "yue"])
+def test_codigo_de_3_letras_e_enviado(monkeypatch, tmp_path, entrada):
+    a = _um_pedaco(monkeypatch, tmp_path)
+    vistas = []
+
+    def handler(req):
+        vistas.append(req.content)
+        return httpx.Response(200, json=_resposta())
+
+    r = t.transcrever(a, tmp_path, _cfg(), lingua=entrada, cliente=_cliente(handler))
+    assert f'name="language"\r\n\r\n{entrada}\r\n'.encode() in vistas[0]
+    assert r.lingua == entrada
+
+
+def test_cache_de_pedaco_depende_do_conteudo(monkeypatch, tmp_path):
+    a = _um_pedaco(monkeypatch, tmp_path)
+    chamadas = []
+
+    def handler(req):
+        chamadas.append(req)
+        return httpx.Response(200, json=_resposta())
+
+    t.transcrever(a, tmp_path, _cfg(), cliente=_cliente(handler))
+    (tmp_path / "transcricao.json").unlink()
+    a.write_bytes(b"y")  # outro áudio, mesmo tamanho
+    t.transcrever(a, tmp_path, _cfg(), cliente=_cliente(handler))
+    assert len(chamadas) == 2
+
+
+@sem_ffmpeg
+@pytest.mark.parametrize("segundos", [10, None])
+def test_pedaco_com_duracao_errada_e_rejeitado(monkeypatch, tmp_path, segundos):
+    src = _audio_real(tmp_path, 30)
+    original = t.subprocess.run
+
+    def encurta(cmd, *a, **k):
+        if "-c:a" not in cmd:
+            return original(cmd, *a, **k)
+        if segundos is None:  # ffmpeg "deu certo" mas o arquivo é ilegível
+            t.Path(cmd[-1]).write_bytes(b"lixo")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        cmd = list(cmd)
+        cmd[cmd.index("-t") + 1] = str(segundos)
+        return original(cmd, *a, **k)
+
+    monkeypatch.setattr(t.subprocess, "run", encurta)
+    with pytest.raises(t.ErroTranscricao, match="incompleto"):
+        t.partir_audio(src, tmp_path / "p")
+    assert list((tmp_path / "p").iterdir()) == []
+
+
+@sem_ffmpeg
+def test_sobra_minuscula_no_fim_nao_e_rejeitada(tmp_path):
+    src = _audio_real(tmp_path, 60.3)
+    assert len(t.partir_audio(src, tmp_path / "p", max_min=1)) == 2

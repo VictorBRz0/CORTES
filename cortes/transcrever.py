@@ -1,6 +1,7 @@
 """Transcricao por API (Groq ou OpenAI), em pedacos, com tempos por palavra."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -18,6 +19,7 @@ from cortes.tipos import Palavra, Segmento, Transcricao
 
 LIMITE_BYTES = 24 * 1024 * 1024
 TENTATIVAS_EXTRAS = 4
+FOLGA_DURACAO = 2.0  # diferenca aceita na duracao de um pedaco (s)
 ESPERA_MAXIMA = 60.0  # teto de cada espera entre tentativas (s)
 DESISTIR_SE_ESPERA = 300.0  # Retry-After maior que isso: nao adianta insistir agora
 ESPERA_PADRAO_LIMITE = 15 * 60  # palpite quando o servico nao diz quanto esperar
@@ -29,13 +31,38 @@ _DESTINOS = {
     "openai": ("https://api.openai.com/v1/audio/transcriptions", "whisper-1"),
 }
 
-_LINGUAS = {
-    "portuguese": "pt", "english": "en", "spanish": "es", "french": "fr", "german": "de",
-    "italian": "it", "japanese": "ja", "korean": "ko", "chinese": "zh", "russian": "ru",
-    "arabic": "ar", "hindi": "hi", "turkish": "tr", "dutch": "nl", "polish": "pl",
-    "ukrainian": "uk", "indonesian": "id", "swedish": "sv", "czech": "cs", "greek": "el",
+# os codigos de lingua que o Whisper aceita (e o nome que ele devolve para cada um)
+_LINGUAS_WHISPER = {
+    "en": "english", "zh": "chinese", "de": "german", "es": "spanish", "ru": "russian",
+    "ko": "korean", "fr": "french", "ja": "japanese", "pt": "portuguese", "tr": "turkish",
+    "pl": "polish", "ca": "catalan", "nl": "dutch", "ar": "arabic", "sv": "swedish",
+    "it": "italian", "id": "indonesian", "hi": "hindi", "fi": "finnish", "vi": "vietnamese",
+    "he": "hebrew", "uk": "ukrainian", "el": "greek", "ms": "malay", "cs": "czech",
+    "ro": "romanian", "da": "danish", "hu": "hungarian", "ta": "tamil", "no": "norwegian",
+    "th": "thai", "ur": "urdu", "hr": "croatian", "bg": "bulgarian", "lt": "lithuanian",
+    "la": "latin", "mi": "maori", "ml": "malayalam", "cy": "welsh", "sk": "slovak",
+    "te": "telugu", "fa": "persian", "lv": "latvian", "bn": "bengali", "sr": "serbian",
+    "az": "azerbaijani", "sl": "slovenian", "kn": "kannada", "et": "estonian",
+    "mk": "macedonian", "br": "breton", "eu": "basque", "is": "icelandic", "hy": "armenian",
+    "ne": "nepali", "mn": "mongolian", "bs": "bosnian", "kk": "kazakh", "sq": "albanian",
+    "sw": "swahili", "gl": "galician", "mr": "marathi", "pa": "punjabi", "si": "sinhala",
+    "km": "khmer", "sn": "shona", "yo": "yoruba", "so": "somali", "af": "afrikaans",
+    "oc": "occitan", "ka": "georgian", "be": "belarusian", "tg": "tajik", "sd": "sindhi",
+    "gu": "gujarati", "am": "amharic", "yi": "yiddish", "lo": "lao", "uz": "uzbek",
+    "fo": "faroese", "ht": "haitian creole", "ps": "pashto", "tk": "turkmen", "nn": "nynorsk",
+    "mt": "maltese", "sa": "sanskrit", "lb": "luxembourgish", "my": "myanmar", "bo": "tibetan",
+    "tl": "tagalog", "mg": "malagasy", "as": "assamese", "tt": "tatar", "haw": "hawaiian",
+    "ln": "lingala", "ha": "hausa", "ba": "bashkir", "jw": "javanese", "su": "sundanese",
+    "yue": "cantonese",
 }
-_CODIGOS_ANTIGOS = {"iw": "he", "in": "id", "fil": "tl"}  # o YouTube ainda usa alguns
+_CODIGO_DO_NOME = {nome: codigo for codigo, nome in _LINGUAS_WHISPER.items()}
+# codigos e nomes diferentes para a mesma lingua (o YouTube ainda usa alguns antigos)
+_APELIDOS = {
+    "iw": "he", "in": "id", "fil": "tl", "nb": "no", "jv": "jw", "burmese": "my",
+    "valencian": "ca", "flemish": "nl", "haitian": "ht", "letzeburgesch": "lb", "pushto": "ps",
+    "panjabi": "pa", "moldavian": "ro", "moldovan": "ro", "sinhalese": "si", "castilian": "es",
+    "mandarin": "zh",
+}
 
 
 class ErroTranscricao(Exception):
@@ -102,7 +129,19 @@ def _origem(audio: Path) -> list[int]:
     return [info.st_size, info.st_mtime_ns]
 
 
-def _codificar(exe: str, audio: Path, saida: Path, inicio: float, passo: int) -> None:
+def _conferir_duracao(flac: Path, esperada: float) -> None:
+    if esperada <= FOLGA_DURACAO:
+        return  # sobra minuscula no fim do audio: pode sair ate vazia
+    try:
+        certa = abs(_duracao(flac) - esperada) <= FOLGA_DURACAO
+    except ErroTranscricao:
+        certa = False
+    if not certa:
+        raise ErroTranscricao("O áudio preparado para a transcrição ficou incompleto (ffmpeg).")
+
+
+def _codificar(exe: str, audio: Path, saida: Path, inicio: float, passo: int,
+               esperada: float) -> None:
     tmp = saida.with_name(saida.stem + ".tmp.flac")
     try:
         r = subprocess.run(
@@ -112,6 +151,7 @@ def _codificar(exe: str, audio: Path, saida: Path, inicio: float, passo: int) ->
         )
         if r.returncode != 0:
             raise ErroTranscricao("Falha ao preparar o áudio para a transcrição (ffmpeg).")
+        _conferir_duracao(tmp, esperada)
         os.replace(tmp, saida)
     finally:
         tmp.unlink(missing_ok=True)
@@ -134,7 +174,7 @@ def partir_audio(audio: Path, pasta: Path, max_min: int = 20) -> list[tuple[Path
         pronta = saida.exists() and _ler_ficha(saida) == {**ficha, "bytes": saida.stat().st_size}
         if not pronta:
             _ficha(saida).unlink(missing_ok=True)
-            _codificar(exe, audio, saida, inicio, passo)
+            _codificar(exe, audio, saida, inicio, passo, ficha["duracao"])
             ficha["bytes"] = saida.stat().st_size
             _gravar_atomico(_ficha(saida), json.dumps(ficha))
         pedacos.append((saida, inicio))
@@ -150,14 +190,17 @@ def estimar_custo(duracao_s: float, cfg: Config) -> float:
     return duracao_s / 3600 * 0.04
 
 
-def _codigo_lingua(nome: str | None) -> str:
+def _codigo_lingua(nome: str | None) -> str | None:
+    """Codigo do Whisper para um codigo ou nome de lingua; None = deixar detectar.
+
+    "pt-BR" -> "pt"; "und", "zxx", "mul" e o que o Whisper nao aceita -> None."""
     if not nome:
-        return ""
-    nome = re.split(r"[-_]", nome.strip().lower())[0]  # "pt-BR" -> "pt"
-    nome = _CODIGOS_ANTIGOS.get(nome, nome)
-    if len(nome) == 2:
+        return None
+    nome = re.split(r"[-_]", nome.strip().lower())[0]
+    nome = _APELIDOS.get(nome, nome)
+    if nome in _LINGUAS_WHISPER:
         return nome
-    return _LINGUAS.get(nome, nome)
+    return _CODIGO_DO_NOME.get(nome)
 
 
 def _chamar(cliente: httpx.Client, cfg: Config, arquivo: Path, lingua: str | None) -> dict:
@@ -258,7 +301,7 @@ def _pedaco(cliente: httpx.Client, cfg: Config, arq: Path, desloc: float, lingua
     uma live longa nao joga fora o que ja foi pago)."""
     guardado = arq.with_suffix(".json")
     chave = {"transcritor": cfg.transcritor, "lingua": lingua or "", "deslocamento": desloc,
-             "bytes": arq.stat().st_size}
+             "sha256": hashlib.sha256(arq.read_bytes()).hexdigest()}
     if guardado.exists():
         try:
             d = json.loads(guardado.read_text(encoding="utf-8"))
@@ -303,10 +346,7 @@ def transcrever(
         except (ValueError, KeyError, TypeError, AttributeError, OSError):
             pass  # cache corrompido (ex.: o Mac desligou no meio da gravacao): refaz
 
-    # codigo que a API aceita (2 letras); "und", nomes desconhecidos etc.: deixa detectar
     lingua = _codigo_lingua(lingua)
-    if len(lingua) != 2:
-        lingua = ""
 
     pedacos = _dividir(Path(audio), pasta / "pedacos")
 
