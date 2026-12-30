@@ -1,6 +1,7 @@
 """Enquadramento do corte: câmera do streamer em cima + conteúdo embaixo, tela cheia seguindo o rosto, ou centralizado."""
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -21,6 +22,9 @@ GRANDE = 0.16  # um rosto dessa largura (fração da tela) quer dizer que a câm
 
 Caixa = tuple[int, int, int, int]
 
+log = logging.getLogger(__name__)
+_avisou_modelo = False  # o aviso do modelo de rosto sai uma vez por processo
+
 
 @dataclass
 class Plano:
@@ -29,6 +33,14 @@ class Plano:
     modo: Literal["camera", "cheia", "centro"]
     camera: Caixa | None = None
     rosto: Caixa | None = None
+
+
+def _avisar_modelo(modelo: Path, erro: Exception) -> None:
+    global _avisou_modelo
+    if not _avisou_modelo:
+        _avisou_modelo = True
+        log.warning("Não consegui carregar o modelo de rosto %s; os cortes vão sair sem acompanhar o rosto. Motivo: %s",
+                    modelo, erro)
 
 
 class Rostos:
@@ -43,8 +55,9 @@ class Rostos:
                 try:  # caminho que o OpenCV não abre (acentos): entrega os bytes do arquivo
                     dado = np.frombuffer(Path(modelo).read_bytes(), np.uint8)
                     self.yunet = cv2.FaceDetectorYN.create("onnx", dado, np.zeros(0, np.uint8), (320, 320), 0.7, 0.3, 50)
-                except Exception:
+                except Exception as e:
                     self.yunet = None
+                    _avisar_modelo(modelo, e)
 
     def em(self, quadro) -> list[tuple[float, float, float, float]]:
         if self.yunet is None:

@@ -96,7 +96,7 @@ def test_audio_original(anton, trecho, tmp_path):
     assert np.corrcoef(a[:n], b[:n])[0, 1] >= 0.9
 
 
-def test_trecho_sem_audio_da_erro(anton, tmp_path):
+def test_trecho_sem_audio_da_erro(tmp_path):
     mudo = tmp_path / "mudo.mp4"
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=640x360:duration=3:rate=30",
                     "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(mudo)], check=True)
@@ -261,13 +261,15 @@ def test_rostos_sem_modelo_nao_fica_em_cache(tmp_path, monkeypatch):
     criados = []
     monkeypatch.setattr(layout, "Rostos", lambda m: criados.append(m) or object())
     modelo = tmp_path / recursos.MODELO_ROSTO
-    layout._rostos(modelo)
-    layout._rostos(modelo)
-    assert len(criados) == 2  # sem o modelo: tenta de novo a cada vez
-    modelo.write_bytes(b"x")
-    a, b = layout._rostos(modelo), layout._rostos(modelo)
-    assert a is b and len(criados) == 3  # com o modelo: um detector só
-    layout._rostos_do_arquivo.cache_clear()
+    try:
+        layout._rostos(modelo)
+        layout._rostos(modelo)
+        assert len(criados) == 2  # sem o modelo: tenta de novo a cada vez
+        modelo.write_bytes(b"x")
+        a, b = layout._rostos(modelo), layout._rostos(modelo)
+        assert a is b and len(criados) == 3  # com o modelo: um detector só
+    finally:
+        layout._rostos_do_arquivo.cache_clear()
 
 
 def test_rostos_com_modelo():
@@ -369,3 +371,134 @@ def test_validar_estilo():
     assert e.cor_destaque == "#ABCDEF" and e.palavras_por_bloco == 4
     with pytest.raises(ValueError, match="Cor de destaque"):
         textos.validar_estilo({"cor_destaque": "#abc"})
+
+
+# ---------- avisos e casos de erro ----------
+
+def _trecho_curto(tmp_path, video=2.0, audio=6.0, nome="curto.mp4"):
+    """Vídeo de `video` s e áudio de `audio` s no mesmo arquivo."""
+    arq = tmp_path / nome
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=640x360:duration=%s:rate=30" % video,
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=%s" % audio, "-c:v", "libx264", "-preset", "ultrafast",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", str(arq)], check=True)
+    return arq
+
+
+def _montar_centro(arq, t0, dur, tmp_path):
+    saida = tmp_path / "s.mp4"
+    mt.montar(arq, t0, dur, [layout.Plano(0.0, 0.0, "centro")], [], _momento(), textos.Estilo(), saida, tmp_path / "s.jpg")
+    return saida
+
+
+def _avisos(caplog):
+    return [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+
+
+def test_audio_avisa_quando_o_ffmpeg_falha(tmp_path, caplog):
+    arq = tmp_path / "quebrado.mp4"
+    arq.write_bytes(b"isto nao e um video")
+    assert len(mt.audio(arq)) == 0
+    assert any("áudio" in a and "quebrado.mp4" in a for a in _avisos(caplog))
+
+
+def test_audio_sem_falha_nao_avisa(trecho, caplog):
+    assert len(mt.audio(trecho, 1.0, 1.0)) > 0
+    assert _avisos(caplog) == []
+
+
+@pytest.mark.parametrize("audio", [6.0, 2.0])
+def test_video_curto_avisa(anton, tmp_path, caplog, audio):
+    _montar_centro(_trecho_curto(tmp_path, video=2.0, audio=audio), 0.0, 4.0, tmp_path)
+    assert any("Faltam 2,0 s de vídeo" in a for a in _avisos(caplog))
+
+
+def test_video_quase_inteiro_nao_avisa(anton, tmp_path, caplog):
+    _montar_centro(_trecho_curto(tmp_path, video=3.7), 0.0, 4.0, tmp_path)
+    assert _avisos(caplog) == []
+
+
+def test_comeco_depois_do_fim_do_video_da_erro(anton, tmp_path):
+    with pytest.raises(RuntimeError, match="Nenhum quadro de vídeo"):
+        _montar_centro(_trecho_curto(tmp_path, video=2.0), 3.0, 2.0, tmp_path)
+    assert not (tmp_path / "s.mp4").exists()
+
+
+def test_sem_quadro_nenhum_da_erro(anton, tmp_path, monkeypatch):
+    class SemQuadros:
+        def __init__(self, *a):
+            pass
+
+        def get(self, prop):
+            return {mt.cv2.CAP_PROP_FPS: 30.0, mt.cv2.CAP_PROP_FRAME_WIDTH: 640, mt.cv2.CAP_PROP_FRAME_HEIGHT: 360}[prop]
+
+        def read(self):
+            return False, None
+
+        def grab(self):
+            return False
+
+        def release(self):
+            pass
+
+    arq = _trecho_curto(tmp_path)
+    monkeypatch.setattr(mt.cv2, "VideoCapture", SemQuadros)
+    with pytest.raises(RuntimeError, match="Nenhum quadro de vídeo"):
+        _montar_centro(arq, 0.0, 2.0, tmp_path)
+    assert not (tmp_path / "s.mp4").exists()
+
+
+@pytest.fixture
+def emoji_quebrado(tmp_path, monkeypatch):
+    """A fonte de emoji existe, mas não abre."""
+    arq = tmp_path / "emoji.ttc"
+    arq.write_bytes(b"isto nao e uma fonte")
+    monkeypatch.setattr(textos, "FONTE_EMOJI", arq)
+    monkeypatch.setattr(textos, "_avisou_emoji", False, raising=False)
+    getattr(textos._emoji, "cache_clear", lambda: None)()
+    try:
+        yield arq
+    finally:
+        getattr(textos._emoji, "cache_clear", lambda: None)()
+
+
+def test_fonte_de_emoji_quebrada_avisa_uma_vez(emoji_quebrado, caplog):
+    assert textos._emoji("😳", 90) is None and textos._emoji("🔥", 90) is None
+    assert len([a for a in _avisos(caplog) if "emoji" in a]) == 1
+
+
+def test_emoji_e_desenhado_uma_vez_por_tamanho(monkeypatch):
+    abertas = []
+    original = textos.ImageFont.truetype(str(FONTE_TESTE), 160) if FONTE_TESTE.exists() else None
+    if original is None:
+        pytest.skip("fonte Anton ausente")
+    monkeypatch.setattr(textos.ImageFont, "truetype", lambda *a, **k: abertas.append(a) or original)
+    getattr(textos._emoji, "cache_clear", lambda: None)()
+    try:
+        a, b = textos._emoji("x", 80), textos._emoji("x", 80)
+        assert a is b and len(abertas) == 1
+        textos._emoji("x", 40)
+        assert len(abertas) == 2
+    finally:
+        getattr(textos._emoji, "cache_clear", lambda: None)()
+
+
+def test_modelo_de_rosto_quebrado_avisa_uma_vez(tmp_path, monkeypatch, caplog):
+    modelo = tmp_path / recursos.MODELO_ROSTO
+    modelo.write_bytes(b"isto nao e um modelo")
+    monkeypatch.setattr(layout, "_avisou_modelo", False, raising=False)
+    assert layout.Rostos(modelo).yunet is None and layout.Rostos(modelo).yunet is None
+    assert len([a for a in _avisos(caplog) if "rosto" in a]) == 1
+
+
+def _legenda(textos_das_palavras, ativo):
+    pal = [Palavra(t, i, i + 1) for i, t in enumerate(textos_das_palavras)]
+    return textos.imagem_da_legenda(Bloco(" ".join(textos_das_palavras), 0, len(pal), pal), ativo, textos.Estilo())
+
+
+def test_palavra_so_emoji_sem_fonte_nao_deixa_vao(anton, monkeypatch, tmp_path):
+    monkeypatch.setattr(textos, "FONTE_EMOJI", tmp_path / "nao-existe.ttc")
+    for ativo, sem in [(0, 0), (2, 1)]:  # o destaque continua na mesma palavra
+        assert np.array_equal(_legenda(["UAU", "😳", "DEMAIS"], ativo), _legenda(["UAU", "DEMAIS"], sem))
+    assert np.array_equal(_legenda(["😳", "UAU"], 1), _legenda(["UAU"], 0))
+    assert np.array_equal(_legenda(["UAU", "😳", "DEMAIS"], 1), _legenda(["UAU", "DEMAIS"], None))
+    assert not _legenda(["😳"], 0)[:, :, 3].any()
