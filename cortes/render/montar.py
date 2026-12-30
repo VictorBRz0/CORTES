@@ -27,6 +27,10 @@ FALTA_TOLERADA = 0.5  # segundos de vídeo que podem faltar no fim do trecho sem
 log = logging.getLogger(__name__)
 
 
+class TrechoSemVideo(RuntimeError):
+    """O trecho baixado não tem nenhum quadro de vídeo para o corte."""
+
+
 def _ffmpeg() -> str:
     f = shutil.which("ffmpeg")
     if not f:
@@ -182,7 +186,7 @@ def montar(trecho: Path, t0: float, dur: float, planos: list[Plano], blocos: lis
            estilo: textos.Estilo, saida: Path, folha: Path) -> None:
     """Grava o corte (H.264 + AAC, só o áudio original) e a folha de conferência com 6 quadros.
     Se o VideoToolbox falhar (comum em Mac Intel antigo), grava de novo com libx264 e passa a usá-lo.
-    Vídeo que acaba antes do fim do corte gera um aviso; sem nenhum quadro para o corte, levanta RuntimeError."""
+    Vídeo que acaba antes do fim do corte gera um aviso; sem nenhum quadro para o corte, levanta TrechoSemVideo."""
     global _so_software
     cod = codificador_atual()
     codigo, erro, minis, falta = _gravar(trecho, t0, dur, planos, blocos, momento, estilo, saida, cod)
@@ -278,7 +282,7 @@ def _gravar(trecho: Path, t0: float, dur: float, planos: list[Plano], blocos: li
             enc.wait()
         if lido < primeiro:
             Path(saida).unlink(missing_ok=True)
-            raise RuntimeError("Nenhum quadro de vídeo para o corte no trecho %s. Baixe o trecho de novo."
+            raise TrechoSemVideo("Nenhum quadro de vídeo para o corte no trecho %s. Baixe o trecho de novo."
                                % Path(trecho).name)
         texto = ""
         if enc.returncode != 0:

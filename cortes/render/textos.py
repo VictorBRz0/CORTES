@@ -119,9 +119,12 @@ def fonte(tamanho: int):
 # ---------- emoji ----------
 
 def texto_visivel(texto: str) -> str:
-    """O texto como vai ser desenhado: sem a fonte de emoji, os emojis saem (em vez de virar quadradinho)."""
+    """O texto como vai ser desenhado: emoji que não dá para desenhar (sem a fonte, ou com ela quebrada) sai,
+    em vez de virar quadradinho ou deixar um espaço duplo."""
     if not FONTE_EMOJI.exists():
         texto = _EMOJI.sub(" ", texto)
+    else:
+        texto = _EMOJI.sub(lambda m: m[0] if _largura(m[0], None, TAMANHO_TITULO) > 0 else " ", texto)
     return " ".join(texto.split())
 
 

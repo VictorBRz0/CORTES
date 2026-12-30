@@ -502,3 +502,18 @@ def test_palavra_so_emoji_sem_fonte_nao_deixa_vao(anton, monkeypatch, tmp_path):
     assert np.array_equal(_legenda(["😳", "UAU"], 1), _legenda(["UAU"], 0))
     assert np.array_equal(_legenda(["UAU", "😳", "DEMAIS"], 1), _legenda(["UAU", "DEMAIS"], None))
     assert not _legenda(["😳"], 0)[:, :, 3].any()
+
+
+def test_sem_quadro_levanta_trecho_sem_video(anton, tmp_path):
+    with pytest.raises(mt.TrechoSemVideo, match="Nenhum quadro de vídeo"):
+        _montar_centro(_trecho_curto(tmp_path, video=2.0), 3.0, 2.0, tmp_path)
+    assert issubclass(mt.TrechoSemVideo, RuntimeError)
+
+
+def test_emoji_com_fonte_quebrada_nao_deixa_espaco_duplo(anton, emoji_quebrado):
+    est = textos.Estilo()
+    com, sem = "UAU 😳 DEMAIS", "UAU DEMAIS"
+    assert textos.texto_visivel(com) == sem
+    for desenhar in (textos.imagem_do_titulo, textos.imagem_do_gancho,
+                     lambda t, e: textos.imagem_da_legenda(Bloco(t, 0, 1, None), None, e)):
+        assert np.array_equal(desenhar(com, est), desenhar(sem, est))
