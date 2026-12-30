@@ -189,6 +189,7 @@ def baixar_chat(info: dict, pasta: Path, cookies: str | None = None) -> list[flo
     return _tempos(pasta)
 
 
+# De propósito diferente de cortes.tempo.relogio: o yt-dlp quer "H:MM:SS" sem zero à esquerda na hora.
 def _relogio(s: float) -> str:
     s = int(max(0, s))
     h, r = divmod(s, 3600)

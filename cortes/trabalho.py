@@ -104,11 +104,7 @@ def _ler_json(caminho: Path):
 
 
 def _momento_de(d: dict) -> Momento:
-    campos = {f.name for f in fields(Momento)}
-    d = {k: v for k, v in d.items() if k in campos}
-    if d.get("camera") is not None:
-        d["camera"] = tuple(d["camera"])
-    return Momento(**d)
+    return Momento.from_json(json.dumps(d))
 
 
 def _params_da_legenda(caminho: Path) -> Path:
@@ -414,7 +410,7 @@ def _conferir_concluido(pasta: Path) -> None:
     _proxima_versao poderia dar um nome que ainda vai ser arquivado, e o momentos.json não descreve cortes/."""
     pendente = any((d / MARCADOR_INCOMPLETO).is_file() for d in (pasta / "cortes").glob("anteriores-*"))
     if pendente or not (pasta / "escolha.json").is_file():
-        raise ErroTrabalho("Este vídeo não terminou de ser processado; rode de novo antes de regerar.")
+        raise ErroTrabalho("Este vídeo não terminou de ser processado; rode de novo antes de mexer nos cortes.")
 
 
 def _cortar_todos(tr: Trabalho, cfg: Config, pasta: Path, t: Transcricao, info: dict, audio: Path,
