@@ -91,3 +91,19 @@ def test_pasta_saida_usuario_inexistente(tmp_path):
 def test_chaves_opcionais_vazias(tmp_path):
     p = _toml(tmp_path, 'groq_key = "g"\nanthropic_key = "a"\nopenai_key = ""\n')
     assert carregar_config(p).openai_key is None
+
+
+def test_transcritor_invalido_nao_vaza_valor(tmp_path):
+    p = _toml(tmp_path, 'anthropic_key = "a"\ntranscritor = "gsk_segredo"\n')
+    with pytest.raises(ErroConfig) as e:
+        carregar_config(p)
+    assert "transcritor" in str(e.value)
+    assert "gsk_segredo" not in str(e.value)
+
+
+def test_arquivo_fora_de_utf8(tmp_path):
+    p = tmp_path / "config.toml"
+    p.write_bytes('# configuração\ngroq_key = "g"\n'.encode("latin-1"))
+    with pytest.raises(ErroConfig) as e:
+        carregar_config(p)
+    assert "UTF-8" in str(e.value)

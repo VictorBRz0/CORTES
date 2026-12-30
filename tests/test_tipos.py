@@ -70,7 +70,7 @@ def _json_momento(**extra):
 
 
 def test_momento_ignora_chaves_desconhecidas():
-    m = Momento.from_json(_json_momento(editado=True, futuro={"x": 1}))
+    m = Momento.from_json(_json_momento(campo_do_futuro=True, futuro={"x": 1}))
     assert m == Momento(1, 0.0, 30.0, 9.0, "m", "t", "g", "p", ["#a"])
 
 

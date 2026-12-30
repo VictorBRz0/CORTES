@@ -67,6 +67,11 @@ def carregar_config(caminho: Path | None = None) -> Config:
             f"Arquivo de configuração não encontrado: {caminho}. "
             "Crie-o com suas chaves (groq_key, anthropic_key)."
         ) from None
+    except UnicodeDecodeError:
+        raise ErroConfig(
+            f"Arquivo de configuração não está em UTF-8 ({caminho}). "
+            "Salve-o de novo escolhendo a codificação UTF-8."
+        ) from None
     except tomllib.TOMLDecodeError as e:
         raise ErroConfig(f"Arquivo de configuração inválido ({caminho}): {e}") from None
 
@@ -74,7 +79,7 @@ def carregar_config(caminho: Path | None = None) -> Config:
     transcritor = dados.get("transcritor", "groq")
     if transcritor not in ("groq", "openai"):
         raise ErroConfig(
-            f"transcritor deve ser 'groq' ou 'openai', não '{transcritor}'."
+            f"'transcritor' deve ser o texto 'groq' ou 'openai' (arquivo {caminho})."
         )
     if not dados.get(f"{transcritor}_key"):
         raise ErroConfig(
