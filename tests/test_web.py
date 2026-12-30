@@ -554,3 +554,11 @@ def test_tirar_limpa_o_inicio(cliente):
     assert a in central.inicios
     assert cliente.delete("/api/trabalhos/%s" % a).status_code == 200
     assert a not in central.inicios and a not in central.trabalhos
+
+
+def test_chave_do_video_aguenta_link_malformado_e_separa_query():
+    from cortes.web.app import _chave_do_video
+    assert _chave_do_video("https://[abc/x") == "https://[abc/x"
+    assert _chave_do_video("https://facebook.com/watch/?v=1") != _chave_do_video("https://facebook.com/watch/?v=2")
+    assert _chave_do_video("https://youtu.be/dQw4w9WgXcQ?t=5") == _chave_do_video(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=9")

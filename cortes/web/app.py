@@ -19,7 +19,7 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Callable
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -105,9 +105,13 @@ VOD_TWITCH = re.compile(r"^/videos/(\d+)")
 def _chave_do_video(link: str) -> str:
     """Chave que é a mesma para todos os links de um vídeo: "youtube:<id>" (youtu.be/ID, watch?v=ID, /live/ID,
     /shorts/ID, com &t= e outros parâmetros ignorados), "twitch:<id>" (twitch.tv/videos/ID) ou, nos outros
-    casos, o link sem esquema, "www.", query nem fragmento."""
-    partes = urlsplit((link or "").strip())
-    host = (partes.hostname or "").lower()
+    casos, o link sem esquema, "www." nem fragmento (da query só ficam v/id/video_id, que mudam de um vídeo para outro, ex. Facebook ?v=)."""
+    texto = (link or "").strip()
+    try:
+        partes = urlsplit(texto)
+        host = (partes.hostname or "").lower()
+    except ValueError:  # link malformado (ex.: "[" no endereço): nunca pode derrubar a fila
+        return texto
     host = host[4:] if host.startswith("www.") else host
     caminho = partes.path.rstrip("/")
     if host == "youtu.be":
@@ -124,7 +128,8 @@ def _chave_do_video(link: str) -> str:
         m = VOD_TWITCH.match(caminho)
         if m:
             return "twitch:" + m.group(1)
-    return host + caminho
+    ident = [(k, v) for k, v in parse_qsl(partes.query) if k in ("v", "id", "video_id")]
+    return host + caminho + ("?" + urlencode(ident) if ident else "")
 
 
 class Central:
