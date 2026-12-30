@@ -53,9 +53,11 @@ class Transcricao:
 
 @dataclass
 class Pico:
-    t: float
+    t: float  # volume: o segundo mais alto; chat: o começo da primeira faixa de 10 s
     tipo: Literal["volume", "chat"]
     valor: float
+    ini: float | None = None  # a sequência inteira, em segundos, de `ini` até `fim`
+    fim: float | None = None  # (None em picos sem sequência: vale só o `t`)
 
 
 @dataclass
