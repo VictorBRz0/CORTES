@@ -1,3 +1,7 @@
+import json
+
+import pytest
+
 from cortes.tipos import (
     Momento,
     Palavra,
@@ -36,3 +40,45 @@ def test_nome_de_arquivo():
 def test_nome_de_arquivo_limite():
     r = nome_de_arquivo("palavra " * 30)
     assert len(r) <= 60 and not r.endswith("-")
+
+
+@pytest.mark.parametrize(
+    "texto, esperado",
+    [
+        ("Straße", "strasse"),
+        ("STRAẞE", "strasse"),
+        ("Øl Łódź", "ol-lodz"),
+        ("æther Œuvre", "aether-oeuvre"),
+        ("Đặng ðe þor", "dang-de-thor"),
+        ("ħal ı ŧa ŋ", "hal-i-ta-ng"),
+        ("Ǿ ǽ", "o-ae"),
+    ],
+)
+def test_nome_de_arquivo_translitera(texto, esperado):
+    assert nome_de_arquivo(texto) == esperado
+
+
+@pytest.mark.parametrize("texto", ["", "😳🔥", "Привет мир", "!!! ---"])
+def test_nome_de_arquivo_vazio_vira_corte(texto):
+    assert nome_de_arquivo(texto) == "corte"
+
+
+def _json_momento(**extra):
+    d = json.loads(Momento(1, 0.0, 30.0, 9.0, "m", "t", "g", "p", ["#a"]).to_json())
+    d.update(extra)
+    return json.dumps(d)
+
+
+def test_momento_ignora_chaves_desconhecidas():
+    m = Momento.from_json(_json_momento(editado=True, futuro={"x": 1}))
+    assert m == Momento(1, 0.0, 30.0, 9.0, "m", "t", "g", "p", ["#a"])
+
+
+@pytest.mark.parametrize("layout", ["xyz", "", None, 3, ["camera"]])
+def test_momento_layout_invalido_vira_auto(layout):
+    assert Momento.from_json(_json_momento(layout=layout)).layout == "auto"
+
+
+@pytest.mark.parametrize("layout", ["auto", "camera", "cheia", "centro"])
+def test_momento_layout_valido_mantido(layout):
+    assert Momento.from_json(_json_momento(layout=layout)).layout == layout

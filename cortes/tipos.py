@@ -4,8 +4,16 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from dataclasses import asdict, dataclass, field
-from typing import Literal
+from dataclasses import asdict, dataclass, field, fields
+from typing import Literal, get_args
+
+Layout = Literal["auto", "camera", "cheia", "centro"]
+
+# Letras que o NFKD não decompõe em letra ASCII + acento.
+_TRANSLITERACAO = str.maketrans({
+    "ß": "ss", "ø": "o", "ł": "l", "æ": "ae", "œ": "oe", "đ": "d",
+    "ð": "d", "þ": "th", "ħ": "h", "ı": "i", "ŧ": "t", "ŋ": "ng",
+})
 
 
 @dataclass
@@ -69,7 +77,7 @@ class Momento:
     gancho: str
     post: str
     hashtags: list[str]
-    layout: Literal["auto", "camera", "cheia", "centro"] = "auto"
+    layout: Layout = "auto"
     camera: tuple[int, int, int, int] | None = None
 
     def to_json(self) -> str:
@@ -77,15 +85,22 @@ class Momento:
 
     @classmethod
     def from_json(cls, texto: str) -> Momento:
-        d = json.loads(texto)
+        conhecidas = {f.name for f in fields(cls)}
+        # JSON salvo por outra versão do programa pode trazer campos a mais.
+        d = {k: v for k, v in json.loads(texto).items() if k in conhecidas}
+        if "layout" in d and d["layout"] not in get_args(Layout):
+            d["layout"] = "auto"
         if d.get("camera") is not None:
             d["camera"] = tuple(d["camera"])
         return cls(**d)
 
 
 def nome_de_arquivo(texto: str) -> str:
-    """Slug seguro: sem acento, sem emoji, minusculas, hifens, ate 60 chars."""
+    """Slug seguro: sem acento, sem emoji, minusculas, hifens, ate 60 chars.
+
+    Devolve "corte" quando nao sobra nenhuma letra ou digito ASCII.
+    """
     sem_acento = unicodedata.normalize("NFKD", texto)
     sem_acento = "".join(c for c in sem_acento if not unicodedata.combining(c))
-    palavras = re.findall(r"[a-z0-9]+", sem_acento.lower())
-    return "-".join(palavras)[:60].rstrip("-")
+    palavras = re.findall(r"[a-z0-9]+", sem_acento.lower().translate(_TRANSLITERACAO))
+    return "-".join(palavras)[:60].rstrip("-") or "corte"

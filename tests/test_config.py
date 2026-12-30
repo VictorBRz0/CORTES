@@ -1,6 +1,6 @@
 import pytest
 
-from cortes.config import Config, ErroConfig, carregar_config
+from cortes.config import PASTA_SAIDA_PADRAO, Config, ErroConfig, carregar_config
 
 
 def _toml(tmp_path, conteudo):
@@ -23,6 +23,7 @@ def test_padroes(tmp_path):
     assert c.modelo == "claude-sonnet-5-5"
     assert c.transcritor == "groq"
     assert c.openai_key is None
+    assert c.pasta_saida == PASTA_SAIDA_PADRAO
 
 
 def test_falta_chave_do_transcritor(tmp_path):
@@ -55,3 +56,38 @@ def test_repr_nao_vaza_chaves(tmp_path):
     texto = repr(carregar_config(p))
     for chave in ("segredo-g", "segredo-o", "segredo-a"):
         assert chave not in texto
+
+
+@pytest.mark.parametrize(
+    "campo, valor, esperado",
+    [
+        ("groq_key", "5", "texto"),
+        ("openai_key", "true", "texto"),
+        ("anthropic_key", '["segredo"]', "texto"),
+        ("modelo", "3", "texto"),
+        ("modelo", '""', "texto"),
+        ("transcritor", '["groq"]', "texto"),
+        ("pasta_saida", "5", "texto"),
+        ("pasta_saida", '"  "', "texto"),
+    ],
+)
+def test_tipo_errado(tmp_path, campo, valor, esperado):
+    campos = {"groq_key": '"g"', "anthropic_key": '"a"', campo: valor}
+    p = _toml(tmp_path, "".join(f"{k} = {v}\n" for k, v in campos.items()))
+    with pytest.raises(ErroConfig) as e:
+        carregar_config(p)
+    assert campo in str(e.value)
+    assert esperado in str(e.value)
+    assert "segredo" not in str(e.value)
+
+
+def test_pasta_saida_usuario_inexistente(tmp_path):
+    p = _toml(tmp_path, 'groq_key = "g"\nanthropic_key = "a"\npasta_saida = "~usuario-que-nao-existe/x"\n')
+    with pytest.raises(ErroConfig) as e:
+        carregar_config(p)
+    assert "pasta_saida" in str(e.value)
+
+
+def test_chaves_opcionais_vazias(tmp_path):
+    p = _toml(tmp_path, 'groq_key = "g"\nanthropic_key = "a"\nopenai_key = ""\n')
+    assert carregar_config(p).openai_key is None
