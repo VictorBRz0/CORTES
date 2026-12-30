@@ -4,9 +4,13 @@ Pasta do trabalho: `cfg.pasta_saida / <id do vídeo>`. O id do vídeo só é con
 então o trabalho começa numa pasta provisória (`pasta_saida/_novos/<id do trabalho>`), que é apagada assim que a
 pasta definitiva é conhecida; daí em diante `tr.pasta` aponta para a pasta do vídeo e `trabalho.json` fica lá.
 Um segundo trabalho do mesmo vídeo cai na mesma pasta e reaproveita o que já foi feito (áudio, transcrição,
-escolha com os mesmos parâmetros, cortes já renderizados). Se a escolha é refeita, os cortes entregues vão para
-cortes/anteriores-<data>/ e o cache de trechos/legendas é limpo. Cada trechos/NN.mp4 tem ao lado trechos/NN.json
-com a faixa da live que ele cobre; um trecho que não cobre o momento é baixado de novo.
+escolha com os mesmos parâmetros, cortes já renderizados). Se a escolha é refeita, o novo momentos.json é gravado
+primeiro e só então os cortes entregues (com uma cópia do momentos.json antigo) vão para cortes/anteriores-<data>/;
+o cache de trechos/legendas é limpo. Cada trechos/NN.mp4 tem ao lado trechos/NN.json com a faixa da live que ele
+cobre (regravada a cada download); um trecho que não cobre o momento é baixado de novo. Cada legendas/NN.json tem
+ao lado legendas/NN.params.json com o "palavras por vez" e a língua de saída com que foi feita; se mudarem, a
+legenda é refeita. Um momento mexido no regerar fica marcado com `editado` em momentos.json e o "sem gancho" não
+apaga mais o gancho dele; a entrada de um corte já entregue nunca é reescrita.
 """
 from __future__ import annotations
 
@@ -100,12 +104,25 @@ def _momento_de(d: dict) -> Momento:
     return Momento(**d)
 
 
-def _salvar_blocos(caminho: Path, blocos: list[Bloco]) -> None:
+def _params_da_legenda(caminho: Path) -> Path:
+    return caminho.with_name(caminho.stem + ".params.json")
+
+
+def _salvar_blocos(caminho: Path, blocos: list[Bloco], palavras_por_bloco: int, lingua_saida: str) -> None:
+    """Grava a legenda e, ao lado, com que parâmetros ela foi feita. Os parâmetros saem antes e voltam depois:
+    se cair no meio, a legenda fica sem parâmetros e é refeita (nunca vale com parâmetros de outra)."""
+    params = _params_da_legenda(caminho)
+    params.unlink(missing_ok=True)
     _escrever_json(caminho, [asdict(b) for b in blocos])
+    _escrever_json(params, {"palavras_por_bloco": palavras_por_bloco, "lingua_saida": lingua_saida})
 
 
-def _ler_blocos(caminho: Path) -> list[Bloco] | None:
+def _ler_blocos(caminho: Path, palavras_por_bloco: int, lingua_saida: str) -> list[Bloco] | None:
+    """A legenda em cache, só se foi feita com o mesmo "palavras por vez" e a mesma língua de saída."""
     try:
+        if _ler_json(_params_da_legenda(caminho)) != {"palavras_por_bloco": palavras_por_bloco,
+                                                       "lingua_saida": lingua_saida}:
+            return None
         dado = _ler_json(caminho)
         return [Bloco(b["texto"], b["ini"], b["fim"],
                       None if b.get("palavras") is None else [Palavra(**p) for p in b["palavras"]]) for b in dado]
@@ -142,7 +159,8 @@ def _proxima_versao(cortes: Path, n: int) -> int:
 
 def _trecho(m: Momento, pasta: Path, info: dict, cookies: str | None) -> tuple[Path, list[float]]:
     """trechos/NN.mp4 cobrindo [m.ini, m.fim], e a faixa da live que ele cobre (gravada em trechos/NN.json).
-    Um arquivo que não cobre o momento (ou sem faixa conhecida) é apagado e baixado de novo."""
+    Um arquivo que não cobre o momento (ou sem faixa conhecida) é apagado e baixado de novo; sempre que o trecho
+    é baixado, a faixa gravada passa a ser a do download novo."""
     arq = pasta / "trechos" / ("%02d.mp4" % m.n)
     meta = pasta / "trechos" / ("%02d.json" % m.n)
     try:
@@ -151,6 +169,9 @@ def _trecho(m: Momento, pasta: Path, info: dict, cookies: str | None) -> tuple[P
         faixa = None
     if faixa is None or len(faixa) != 2 or not faixa[0] <= m.ini < m.fim <= faixa[1]:
         arq.unlink(missing_ok=True)
+        faixa = None
+    if not arq.exists():  # vai baixar: a faixa antiga (de outro download) não vale mais
+        meta.unlink(missing_ok=True)
         faixa = None
     trecho = baixar_trecho(info, pasta, m.n, m.ini, m.fim, cookies)
     if faixa is None:
@@ -270,9 +291,6 @@ def _etapas(tr: Trabalho, cfg: Config, marcar) -> None:
     # ---- escolher
     marcar("escolhendo", 0.0, "Procurando os melhores momentos…")
     mantidos, quase, anteriores = _escolha(tr, cfg, pasta, t, info, audio, chat, marcar)
-    if tr.gancho is False:
-        mantidos = [dataclasses.replace(m, gancho="") for m in mantidos]
-        quase = [dataclasses.replace(m, gancho="") for m in quase]
     _escrever_json(pasta / "quase.json", [asdict(m) for m in quase])
     marcar(fracao=1.0)
     if not mantidos:
@@ -305,7 +323,11 @@ def _escolha(tr: Trabalho, cfg: Config, pasta: Path, t: Transcricao, info: dict,
     try:
         if _ler_json(pasta / "escolha.json") == params:
             entradas = _ler_json(pasta / "momentos.json")
-            return ([_momento_de(d) for d in entradas], [_momento_de(d) for d in _ler_json(pasta / "quase.json")],
+            mantidos = [_momento_de(d) for d in entradas]
+            if tr.gancho is False:  # um gancho que a pessoa escreveu no regerar fica
+                mantidos = [m if d.get("editado") else dataclasses.replace(m, gancho="")
+                            for m, d in zip(mantidos, entradas)]
+            return (mantidos, [_momento_de(d) for d in _ler_json(pasta / "quase.json")],
                     {d["n"]: d for d in entradas})
     except (OSError, ValueError, KeyError, TypeError):
         pass
@@ -313,16 +335,29 @@ def _escolha(tr: Trabalho, cfg: Config, pasta: Path, t: Transcricao, info: dict,
     marcar(fracao=0.2)
     janelas = montar_janelas(t, picos)
     mantidos, quase = escolher(janelas, t, info, cfg, tr.lingua_saida, tr.quantos)
-    (pasta / "escolha.json").unlink(missing_ok=True)  # só vale depois que momentos.json for gravado
-    _arquivar_escolha_anterior(pasta)
+    if tr.gancho is False:
+        mantidos = [dataclasses.replace(m, gancho="") for m in mantidos]
+        quase = [dataclasses.replace(m, gancho="") for m in quase]
+    (pasta / "escolha.json").unlink(missing_ok=True)  # só vale depois de arquivar tudo e gravar momentos.json
+    _arquivar_escolha_anterior(pasta, [_entrada_nova(m) for m in mantidos])
     return mantidos, quase, {}
 
 
-def _arquivar_escolha_anterior(pasta: Path) -> None:
+def _entrada_nova(m: Momento) -> dict:
+    return dict(asdict(m), arquivo=None, erro=None, trecho=_trecho_baixado(m))
+
+
+def _arquivar_escolha_anterior(pasta: Path, novas: list[dict]) -> None:
     """Escolha nova: os números NN passam a ser outros momentos. Os cortes entregues vão para
-    cortes/anteriores-<data>/ (nada é apagado nem sobrescrito); trechos e legendas, que são só cache, saem."""
+    cortes/anteriores-<data>/ (nada é apagado nem sobrescrito); trechos e legendas, que são só cache, saem.
+
+    Ordem pensada para uma queda em qualquer ponto não perder nada: (1) a pasta do arquivo recebe uma cópia do
+    momentos.json antigo; (2) o momentos.json novo é gravado (atômico); (3) os cortes são movidos; (4) o cache sai.
+    Enquanto escolha.json não existe (só é gravado depois disto), rodar de novo refaz a escolha e arquiva o que
+    tiver sobrado em cortes/ — um corte antigo nunca é tomado como entregue para o momento novo."""
     cortes = pasta / "cortes"
     antigos = [a for a in cortes.iterdir() if a.is_file()] if cortes.is_dir() else []
+    destino = None
     if antigos:
         destino = cortes / ("anteriores-" + time.strftime("%Y%m%d-%H%M%S"))
         k = 2
@@ -330,8 +365,15 @@ def _arquivar_escolha_anterior(pasta: Path) -> None:
             destino = destino.with_name(destino.name.split("~")[0] + "~%d" % k)
             k += 1
         destino.mkdir(parents=True)
-        for a in antigos:
-            os.replace(a, destino / a.name)
+        try:
+            momentos_antigos = _ler_json(pasta / "momentos.json")
+        except (OSError, ValueError):
+            momentos_antigos = None
+        if momentos_antigos is not None:
+            _escrever_json(destino / "momentos.json", momentos_antigos)
+    _escrever_json(pasta / "momentos.json", novas)
+    for a in antigos:
+        os.replace(a, destino / a.name)
     for cache in ("trechos", "legendas"):
         shutil.rmtree(pasta / cache, ignore_errors=True)
 
@@ -340,8 +382,17 @@ def _cortar_todos(tr: Trabalho, cfg: Config, pasta: Path, t: Transcricao, info: 
                   mantidos: list[Momento], anteriores: dict[int, dict], marcar) -> list[dict]:
     cortes = pasta / "cortes"
     cortes.mkdir(parents=True, exist_ok=True)
-    entradas = [dict(asdict(m), arquivo=None, erro=None,
-                     trecho=anteriores.get(m.n, {}).get("trecho") or _trecho_baixado(m)) for m in mantidos]
+    entradas = []
+    for m in mantidos:
+        anterior = anteriores.get(m.n, {})
+        if anterior.get("arquivo") and (pasta / anterior["arquivo"]).exists():
+            entradas.append(dict(anterior))  # corte já entregue: a entrada fica como está
+            continue
+        entrada = _entrada_nova(m)
+        entrada["trecho"] = anterior.get("trecho") or entrada["trecho"]
+        if anterior.get("editado"):
+            entrada["editado"] = True
+        entradas.append(entrada)
 
     def gravar() -> None:
         _escrever_json(pasta / "momentos.json", entradas)
@@ -360,10 +411,11 @@ def _cortar_todos(tr: Trabalho, cfg: Config, pasta: Path, t: Transcricao, info: 
             base = pronto.stem
         try:
             if pronto.exists():  # R4: um corte já entregue nunca é renderizado de novo
-                _escrever_txt(m, base, cortes, info)
+                _escrever_txt(_momento_de(entrada), base, cortes, info)
             else:
                 blocos = blocos_do_corte(m, t, tr.lingua_saida, cfg, estilo.palavras_por_bloco)
-                _salvar_blocos(pasta / "legendas" / ("%02d.json" % m.n), blocos)
+                _salvar_blocos(pasta / "legendas" / ("%02d.json" % m.n), blocos,
+                               estilo.palavras_por_bloco, tr.lingua_saida)
                 pronto, entrada["trecho"] = _renderizar(m, base, pasta, info, audio, blocos, tr.cookies)
             entrada["arquivo"] = pronto.relative_to(pasta).as_posix()
         except Exception as e:  # noqa: BLE001 — um corte que falha não derruba os outros
@@ -398,13 +450,13 @@ def regerar(tr: Trabalho, n: int, mudancas: dict, cfg: Config) -> Path:
     t = transcrever(audio, pasta, cfg)  # vem do cache
     mudou_tempo = (m.ini, m.fim) != (antes.ini, antes.fim)
     caminho_blocos = pasta / "legendas" / ("%02d.json" % n)
-    blocos = None if mudou_tempo else _ler_blocos(caminho_blocos)
+    estilo = estilo_do_video(pasta)  # "palavras por vez" mudou na página: a legenda em cache não serve
+    blocos = None if mudou_tempo else _ler_blocos(caminho_blocos, estilo.palavras_por_bloco, tr.lingua_saida)
     if blocos and traduz(t.lingua, tr.lingua_saida) and any(b.palavras is None for b in blocos):
         blocos = None  # legenda traduzida antiga (frase inteira): refaz em pedaços sincronizados
     if blocos is None:
-        estilo = estilo_do_video(pasta)
         blocos = blocos_do_corte(m, t, tr.lingua_saida, cfg, estilo.palavras_por_bloco)
-        _salvar_blocos(caminho_blocos, blocos)
+        _salvar_blocos(caminho_blocos, blocos, estilo.palavras_por_bloco, tr.lingua_saida)
 
     garantir_recursos()
     cortes = pasta / "cortes"
@@ -413,8 +465,9 @@ def regerar(tr: Trabalho, n: int, mudancas: dict, cfg: Config) -> Path:
     base = _base(n, m.titulo) + ("-v%d" % versao if versao > 1 else "")
     saida, trecho = _renderizar(m, base, pasta, info, audio, blocos, tr.cookies)  # baixa de novo se precisar
 
-    entrada.clear()
-    entrada.update(dict(asdict(m), arquivo=saida.relative_to(pasta).as_posix(), erro=None, trecho=trecho))
+    entrada.clear()  # editado: o "sem gancho" de um rodar de novo não apaga o que a pessoa escreveu
+    entrada.update(dict(asdict(m), arquivo=saida.relative_to(pasta).as_posix(), erro=None, trecho=trecho,
+                        editado=True))
     _escrever_json(pasta / "momentos.json", entradas)
     return saida
 
@@ -485,7 +538,7 @@ def promover(tr: Trabalho, k: int, cfg: Config) -> Path:
     t = transcrever(audio, pasta, cfg)  # vem do cache
     estilo = estilo_do_video(pasta)
     blocos = blocos_do_corte(m, t, tr.lingua_saida, cfg, estilo.palavras_por_bloco)
-    _salvar_blocos(pasta / "legendas" / ("%02d.json" % n), blocos)
+    _salvar_blocos(pasta / "legendas" / ("%02d.json" % n), blocos, estilo.palavras_por_bloco, tr.lingua_saida)
     garantir_recursos()
     cortes = pasta / "cortes"
     cortes.mkdir(parents=True, exist_ok=True)
