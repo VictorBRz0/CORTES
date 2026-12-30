@@ -2,7 +2,7 @@
 
 Links por variável de ambiente (um vídeo público curto, 5 a 10 min):
   CORTES_LINK_PT  vídeo em português
-  CORTES_LINK_EN  vídeo em inglês (saída legendada em português, modo frase)
+  CORTES_LINK_EN  vídeo em inglês (saída legendada em português, em pedaços curtos)
 """
 import dataclasses
 import json
@@ -19,13 +19,15 @@ pytestmark = pytest.mark.real
 
 
 @pytest.fixture
-def cfg(tmp_path):
+def cfg(tmp_path, monkeypatch):
     if os.environ.get("CORTES_TESTE_REAL") != "1":
         pytest.skip("defina CORTES_TESTE_REAL=1 para rodar com serviços reais")
     try:
         c = carregar_config()
     except ErroConfig as e:
         pytest.skip("configuração indisponível: %s" % e)
+    # estilo padrão (3 palavras por vez), sem o estilo salvo pelo dono na página
+    monkeypatch.setenv("CORTES_HOME", str(tmp_path / "casa"))
     return dataclasses.replace(c, pasta_saida=tmp_path / "saida")
 
 
@@ -50,6 +52,25 @@ def _tamanho(mp4):
     return tuple(int(x) for x in saida.split(","))
 
 
+def _blocos(tr):
+    """Todos os blocos de legenda de todos os cortes (legendas/NN.json)."""
+    arquivos = sorted((tr.pasta / "legendas").glob("*.json"))
+    assert arquivos, "nenhuma legenda gerada"
+    blocos = []
+    for arq in arquivos:
+        do_corte = json.loads(arq.read_text(encoding="utf-8"))
+        assert do_corte, "legenda vazia em %s" % arq.name
+        blocos += do_corte
+    return blocos
+
+
+def _conferir_palavra_a_palavra(blocos):
+    for b in blocos:
+        assert b["palavras"], "bloco sem palavras (legenda em frase inteira): %r" % b["texto"]
+        assert len(b["palavras"]) <= 3, "mais de 3 palavras no bloco: %r" % b["texto"]
+        assert " ".join(p["texto"] for p in b["palavras"]) == b["texto"]
+
+
 def test_video_em_portugues(cfg):
     tr = _rodar(cfg, _link("CORTES_LINK_PT"))
     cortes = tr.pasta / "cortes"
@@ -58,11 +79,14 @@ def test_video_em_portugues(cfg):
     assert _tamanho(mp4s[0]) == (1080, 1920)
     txts = sorted(cortes.glob("*.txt"))
     assert txts and "#" in txts[0].read_text(encoding="utf-8")
+    _conferir_palavra_a_palavra(_blocos(tr))
 
 
-def test_video_em_ingles_legenda_em_frase(cfg):
+def test_video_em_ingles_legenda_traduzida_em_pedacos(cfg):
     tr = _rodar(cfg, _link("CORTES_LINK_EN"))
-    arquivos = sorted((tr.pasta / "legendas").glob("*.json"))
-    assert arquivos, "nenhuma legenda gerada"
-    blocos = json.loads(arquivos[0].read_text(encoding="utf-8"))
-    assert blocos and all(b["palavras"] is None for b in blocos)
+    blocos = _blocos(tr)
+    _conferir_palavra_a_palavra(blocos)
+    # Palavras sintéticas (da tradução) são coladas uma na outra; as da transcrição têm pausas entre si.
+    for b in blocos:
+        for antes, depois in zip(b["palavras"], b["palavras"][1:]):
+            assert antes["fim"] == depois["ini"], "tempos não são os da tradução: %r" % b["texto"]
