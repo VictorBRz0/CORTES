@@ -3,16 +3,11 @@ from __future__ import annotations
 
 import math
 
+from cortes.tempo import relogio as _relogio
 from cortes.tipos import Pico, Transcricao
 
 LEGENDA = ("ALTO+9dB = o streamer ficou 9 dB acima do normal daqueles minutos. "
            "CHAT x3.1 = o chat andou 3,1 vezes mais rápido.")
-
-
-def _relogio(s: float) -> str:
-    h, r = divmod(int(max(0.0, s)), 3600)
-    m, seg = divmod(r, 60)
-    return "%02d:%02d:%02d" % (h, m, seg)
 
 
 def _encosta(p: Pico, ini: float, fim: float, depois: float) -> bool:

@@ -6,10 +6,9 @@ import json
 import re
 from dataclasses import dataclass
 
-import anthropic
-
+from cortes import ia
 from cortes.config import Config
-from cortes.escolher import ErroEscolha, _estrangeiro, _pedir_ferramenta
+from cortes.ia import nome_lingua as _nome_lingua
 from cortes.tipos import Momento, Palavra, Segmento, Transcricao
 
 LETRAS_POR_BLOCO = 18
@@ -20,11 +19,6 @@ MIN_PEDACO = 0.25  # segundos mínimos por pedaço sem casamento antes de dividi
 PASSO_MIN = 0.05  # distância mínima entre inícios de pedaços
 MIN_TELA = 0.4  # tempo mínimo de um pedaço na tela, se houver vão até o próximo
 FALA_MIN = 0.15  # duração mínima da fala de um pedaço casado (palavra com ini == fim)
-
-_LINGUAS = {
-    "pt": "português", "en": "inglês", "es": "espanhol", "fr": "francês", "de": "alemão",
-    "it": "italiano", "ja": "japonês", "ko": "coreano", "zh": "chinês", "ru": "russo",
-}
 
 _PEDACO = {
     "type": "object",
@@ -50,7 +44,7 @@ FERRAMENTA_TRADUCAO = {
 }
 
 
-class ErroTraducao(Exception):
+class ErroTraducao(ia.ErroIA):
     """Erro ao traduzir as legendas, com mensagem em português (nunca contém a chave)."""
 
 
@@ -64,11 +58,7 @@ class Bloco:
 
 def traduz(lingua_origem: str | None, lingua_saida: str | None) -> bool:
     """A legenda é traduzida? Só quando as duas línguas são conhecidas e diferentes (como na escolha)."""
-    return _estrangeiro(lingua_origem, lingua_saida)
-
-
-def _lingua2(codigo: str) -> str:
-    return (codigo or "").strip().lower()[:2]
+    return ia.estrangeiro(lingua_origem, lingua_saida)
 
 
 def _limpar(w: str) -> str:
@@ -211,7 +201,11 @@ def _peso(texto: str) -> float:
 
 def _tempos_casados(textos: list[str], origens: list[str], pal: list[Palavra],
                     s_ini: float, s_fim: float) -> list[tuple[float, float]] | None:
-    """(início, fim da fala) de cada pedaço pelas palavras originais; None se não der para casar."""
+    """(início, fim da fala) de cada pedaço com texto, pelas palavras originais; None se não der para casar.
+
+    Pedaços de texto vazio (`textos[k] == ""`) entram no casamento, mas somem no fim: o tempo deles
+    fica com o pedaço anterior (ou, no começo do segmento, com o seguinte).
+    """
     toks = [_norm(p.texto) for p in pal]
     ini: list[float | None] = []
     fala: list[float | None] = []
@@ -248,6 +242,19 @@ def _tempos_casados(textos: list[str], origens: list[str], pal: list[Palavra],
         for k, a, b in zip(grupo, fr, fr[1:]):
             ini[k], fala[k] = a, b
         i = j
+    cheios = [k for k in range(n) if textos[k]]
+    if not cheios:
+        return None
+    for k in range(n):  # pedaço vazio: o tempo dele vai para o vizinho
+        if textos[k]:
+            continue
+        antes = [c for c in cheios if c < k]
+        if antes:
+            fala[antes[-1]] = max(fala[antes[-1]], fala[k])
+        else:
+            ini[cheios[0]] = min(ini[cheios[0]], ini[k])
+    ini, fala = [ini[k] for k in cheios], [fala[k] for k in cheios]
+    n = len(cheios)
     for k in range(n):  # palavra sem duração (ini == fim): empresta um pouco do vão até o próximo
         if fala[k] - ini[k] < FALA_MIN:
             teto = ini[k + 1] if k + 1 < n else max(s_fim, ini[k] + FALA_MIN)
@@ -269,19 +276,25 @@ def alinhar_pedacos(seg: Segmento, pedacos: list[tuple[str, str]], m_ini: float,
 
     Cada pedaço começa na primeira palavra original que ele traduz; os que não casam ficam entre
     os vizinhos, proporcionais ao tamanho do texto; se nada casar, o segmento todo é dividido
-    proporcionalmente. Pedaços acima do limite são divididos mantendo o seu tempo.
+    proporcionalmente (do início da primeira palavra ao fim da última, quando há palavras).
+    Pedaços que ficam sem texto depois da limpeza (",", '"..."') somem e o tempo deles vai para o
+    vizinho. Pedaços acima do limite são divididos mantendo o seu tempo.
     """
-    itens = [(t, o) for pt, o in pedacos if (t := _texto_pedaco(pt))]
-    if not itens:
+    todos = [_texto_pedaco(pt) for pt, _ in pedacos]
+    textos = [t for t in todos if t]
+    if not textos:
         return []
-    textos, origens = [t for t, _ in itens], [o for _, o in itens]
     pal = [Palavra(p.texto, p.ini - m_ini, p.fim - m_ini) for p in seg.palavras]
     s_ini, s_fim = seg.ini - m_ini, seg.fim - m_ini
     if pal:
-        s_ini, s_fim = min(s_ini, pal[0].ini), max(s_fim, pal[-1].fim)
+        p_ini, p_fim = min(p.ini for p in pal), max(p.fim for p in pal)
+        if p_fim > p_ini:  # a fala, sem o silêncio em volta
+            s_ini, s_fim = p_ini, p_fim
+        else:  # palavras sem duração: o segmento, esticado até elas
+            s_ini, s_fim = min(s_ini, p_ini), max(s_fim, p_fim)
     if s_fim <= s_ini:
         return []
-    tempos = _tempos_casados(textos, origens, pal, s_ini, s_fim)
+    tempos = _tempos_casados(todos, [o for _, o in pedacos], pal, s_ini, s_fim)
     if tempos is None:
         fr = _dividir(s_ini, s_fim, [_peso(t) for t in textos])
         tempos = list(zip(fr, fr[1:]))
@@ -318,10 +331,6 @@ def _no_corte(blocos: list[Bloco], dur: float) -> list[Bloco]:
         pal = [Palavra(p.texto, r(p.ini), r(p.fim)) for p in pal]
         out.append(Bloco(b.texto, r(ini), r(fim), pal or None))
     return out
-
-
-def _nome_lingua(codigo: str) -> str:
-    return _LINGUAS.get(codigo, codigo or "desconhecida")
 
 
 def _prompt_traducao(de: str, para: str, por_bloco: int) -> str:
@@ -396,7 +405,7 @@ def _pedacos_validos(d: dict | None, quantos: int) -> list[list[tuple[str, str]]
         if not all(isinstance(p, dict) and isinstance(p.get("pt"), str) and isinstance(p.get("origem"), str)
                    for p in ps):
             return None
-        if not any(p["pt"].strip() for p in ps):
+        if not any(_texto_pedaco(p["pt"]) for p in ps):  # tudo vira vazio depois da limpeza
             return None
         out.append([(p["pt"], p["origem"]) for p in ps])
     return out
@@ -408,10 +417,8 @@ def _traduzir(textos: list[str], de: str, para: str, cfg: Config, cliente,
     sistema = [{"type": "text", "text": _prompt_traducao(de, para, por_bloco)}]
     pedido = "Trechos (um por linha numerada):\n" + "\n".join(f"{i}. {x}" for i, x in enumerate(textos, 1))
     for _ in range(TENTATIVAS):
-        try:
-            d = _pedir_ferramenta(cliente, cfg, sistema, pedido, "registrar_traducoes", [FERRAMENTA_TRADUCAO])
-        except ErroEscolha as e:
-            raise ErroTraducao(str(e)) from None
+        d = ia.pedir_ferramenta(cliente, cfg, sistema, pedido, "registrar_traducoes", [FERRAMENTA_TRADUCAO],
+                                erro=ErroTraducao)
         pedacos = _pedacos_validos(d, len(textos))
         if pedacos is not None:
             return pedacos
@@ -428,9 +435,9 @@ def blocos_do_corte(m: Momento, t: Transcricao, lingua_saida: str, cfg: Config,
     if not segs:
         return []
     if cliente is None:
-        cliente = anthropic.Anthropic(api_key=cfg.anthropic_key)
-    traducoes = _traduzir([" ".join(s.texto.split()) for s in segs], _lingua2(t.lingua),
-                          _lingua2(lingua_saida), cfg, cliente, palavras_por_bloco)
+        cliente = ia.cliente(cfg)
+    traducoes = _traduzir([" ".join(s.texto.split()) for s in segs], ia.lingua2(t.lingua),
+                          ia.lingua2(lingua_saida), cfg, cliente, palavras_por_bloco)
     dur = m.fim - m.ini
     blocos = []
     for s, pedacos in zip(segs, traducoes):

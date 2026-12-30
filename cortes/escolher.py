@@ -7,9 +7,11 @@ import re
 from importlib import resources
 from typing import Any
 
-import anthropic
-
+from cortes import ia
 from cortes.config import Config
+from cortes.ia import estrangeiro as _estrangeiro
+from cortes.ia import nome_lingua as _nome_lingua
+from cortes.tempo import relogio as _relogio
 from cortes.tipos import Momento, Transcricao
 
 NOTA_MINIMA = 60
@@ -20,11 +22,6 @@ MAX_POST = 300
 HASHTAGS_MIN, HASHTAGS_MAX = 4, 6
 
 log = logging.getLogger(__name__)
-
-_LINGUAS = {
-    "pt": "português", "en": "inglês", "es": "espanhol", "fr": "francês", "de": "alemão",
-    "it": "italiano", "ja": "japonês", "ko": "coreano", "zh": "chinês", "ru": "russo",
-}
 
 PERGUNTAS = {
     "entende_em_3s": "Quem nunca viu o vídeo entende em três segundos?",
@@ -92,7 +89,7 @@ FERRAMENTA_CORRECAO = {
 FERRAMENTAS = [FERRAMENTA_MOMENTOS, FERRAMENTA_CORRECAO]
 
 
-class ErroEscolha(Exception):
+class ErroEscolha(ia.ErroIA):
     """Erro ao falar com a IA, com mensagem em português (nunca contém a chave)."""
 
 
@@ -100,20 +97,6 @@ class ErroEscolha(Exception):
 
 def _modelo_prompt() -> str:
     return resources.files("cortes").joinpath("prompts/escolher.md").read_text(encoding="utf-8")
-
-
-def _nome_lingua(codigo: str) -> str:
-    return _LINGUAS.get((codigo or "").lower(), codigo or "desconhecida")
-
-
-def _lingua2(codigo: str | None) -> str:
-    return (codigo or "").strip().lower()[:2]
-
-
-def _estrangeiro(lingua_origem: str | None, lingua_saida: str | None) -> bool:
-    """A fala está numa língua diferente da saída? Língua desconhecida conta como a mesma."""
-    origem, saida = _lingua2(lingua_origem), _lingua2(lingua_saida)
-    return bool(origem and saida and origem != saida)
 
 
 def _secao_estrangeiro() -> str:
@@ -164,12 +147,6 @@ def _segundos(v: Any) -> float:
             total = total * 60 + float(parte)
         return total
     return float(s)
-
-
-def _relogio(s: float) -> str:
-    h, r = divmod(int(max(0.0, s)), 3600)
-    m, seg = divmod(r, 60)
-    return "%02d:%02d:%02d" % (h, m, seg)
 
 
 def _frases(t: Transcricao) -> list[tuple[float, float]]:
@@ -323,43 +300,9 @@ def _cortar_no_limite(m: Momento, canal: str) -> Momento:
 
 # ---------------------------------------------------------------- API
 
-def _chamar(cliente, **kw):
-    try:
-        return cliente.messages.create(**kw)
-    except anthropic.AuthenticationError:
-        raise ErroEscolha("A Anthropic recusou a chave. Confira 'anthropic_key' em "
-                          "~/.cortes-virais/config.toml.") from None
-    except anthropic.PermissionDeniedError:
-        raise ErroEscolha("A chave da Anthropic não tem permissão para usar este modelo.") from None
-    except anthropic.NotFoundError:
-        raise ErroEscolha(f"O modelo '{kw.get('model')}' não foi encontrado na Anthropic. "
-                          "Confira 'modelo' no arquivo de configuração.") from None
-    except anthropic.RateLimitError:
-        raise ErroEscolha("A Anthropic recusou por limite de uso ou de crédito. "
-                          "Tente de novo em alguns minutos.") from None
-    except anthropic.APIStatusError as e:
-        raise ErroEscolha(f"A Anthropic devolveu um erro ({e.status_code}). "
-                          "Tente de novo em alguns minutos.") from None
-    except anthropic.APIConnectionError:
-        raise ErroEscolha("Não consegui falar com a Anthropic (rede ou tempo esgotado). "
-                          "Confira a internet e tente de novo.") from None
-    except anthropic.APIError:
-        raise ErroEscolha("Erro inesperado ao falar com a Anthropic.") from None
-
-
-def _pedir_ferramenta(cliente, cfg: Config, sistema: list[dict], texto: str, ferramenta: str,
-                      ferramentas: list[dict] | None = None) -> dict | None:
-    """Uma pergunta à IA; devolve a entrada da ferramenta pedida (ou None). Tenta 2 vezes."""
-    for _ in range(2):
-        r = _chamar(cliente, model=cfg.modelo, max_tokens=16000, system=sistema, tools=ferramentas or FERRAMENTAS,
-                    tool_choice={"type": "auto"}, messages=[{"role": "user", "content": texto}])
-        if r.stop_reason == "refusal":
-            return None
-        if r.stop_reason != "max_tokens":
-            for b in r.content:
-                if b.type == "tool_use" and b.name == ferramenta and isinstance(b.input, dict):
-                    return b.input
-    return None
+def _pedir_ferramenta(cliente, cfg: Config, sistema: list[dict], texto: str, ferramenta: str) -> dict | None:
+    """Uma pergunta à IA com as ferramentas da escolha; erros da API viram ErroEscolha."""
+    return ia.pedir_ferramenta(cliente, cfg, sistema, texto, ferramenta, FERRAMENTAS, erro=ErroEscolha)
 
 
 _LINHA_MARCADA = re.compile(r"^\[(\d+:\d\d:\d\d)\] ((?:ALTO\+\d+dB |CHAT x[\d.]+ )+)\| ", re.M)
@@ -424,7 +367,7 @@ def escolher(janelas: list[str], t: Transcricao, info: dict, cfg: Config, lingua
              quantos: int, cliente=None) -> tuple[list[Momento], list[Momento]]:
     """Lê as janelas, devolve (mantidos, quase) ordenados por nota, já com textos válidos."""
     if cliente is None:
-        cliente = anthropic.Anthropic(api_key=cfg.anthropic_key)
+        cliente = ia.cliente(cfg)
     sistema = [{"type": "text", "text": montar_prompt(info, t.lingua, lingua_saida),
                 "cache_control": {"type": "ephemeral"}}]
     estrangeiro = _estrangeiro(t.lingua, lingua_saida)
