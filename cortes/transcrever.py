@@ -35,6 +35,7 @@ _LINGUAS = {
     "arabic": "ar", "hindi": "hi", "turkish": "tr", "dutch": "nl", "polish": "pl",
     "ukrainian": "uk", "indonesian": "id", "swedish": "sv", "czech": "cs", "greek": "el",
 }
+_CODIGOS_ANTIGOS = {"iw": "he", "in": "id", "fil": "tl"}  # o YouTube ainda usa alguns
 
 
 class ErroTranscricao(Exception):
@@ -83,8 +84,43 @@ def _duracao(audio: Path) -> float:
     return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
 
 
+def _ficha(pedaco: Path) -> Path:
+    """Anotacao de como o pedaco foi cortado (o pedaco_NNN.json guarda a resposta da API)."""
+    return pedaco.with_suffix(".corte.json")
+
+
+def _ler_ficha(pedaco: Path) -> dict:
+    try:
+        d = json.loads(_ficha(pedaco).read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _origem(audio: Path) -> list[int]:
+    info = audio.stat()
+    return [info.st_size, info.st_mtime_ns]
+
+
+def _codificar(exe: str, audio: Path, saida: Path, inicio: float, passo: int) -> None:
+    tmp = saida.with_name(saida.stem + ".tmp.flac")
+    try:
+        r = subprocess.run(
+            [exe, "-v", "error", "-y", "-ss", str(inicio), "-t", str(passo), "-i", str(audio),
+             "-vn", "-ac", "1", "-ar", "16000", "-c:a", "flac", str(tmp)],
+            capture_output=True, text=True,
+        )
+        if r.returncode != 0:
+            raise ErroTranscricao("Falha ao preparar o áudio para a transcrição (ffmpeg).")
+        os.replace(tmp, saida)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def partir_audio(audio: Path, pasta: Path, max_min: int = 20) -> list[tuple[Path, float]]:
-    """Converte para FLAC 16 kHz mono em pedacos; devolve (arquivo, deslocamento_s)."""
+    """Converte para FLAC 16 kHz mono em pedacos; devolve (arquivo, deslocamento_s).
+
+    Reaproveita o pedaco que ja existe quando foi cortado do mesmo audio, no mesmo ponto."""
     pasta.mkdir(parents=True, exist_ok=True)
     exe = _ffmpeg()
     passo = max_min * 60
@@ -93,13 +129,14 @@ def partir_audio(audio: Path, pasta: Path, max_min: int = 20) -> list[tuple[Path
     inicio, i = 0.0, 0
     while inicio < total:
         saida = pasta / f"pedaco_{i:03d}.flac"
-        r = subprocess.run(
-            [exe, "-v", "error", "-y", "-ss", str(inicio), "-t", str(passo), "-i", str(audio),
-             "-vn", "-ac", "1", "-ar", "16000", "-c:a", "flac", str(saida)],
-            capture_output=True, text=True,
-        )
-        if r.returncode != 0:
-            raise ErroTranscricao("Falha ao preparar o áudio para a transcrição (ffmpeg).")
+        ficha = {"origem": _origem(audio), "max_min": max_min, "inicio": inicio,
+                 "duracao": min(float(passo), total - inicio)}
+        pronta = saida.exists() and _ler_ficha(saida) == {**ficha, "bytes": saida.stat().st_size}
+        if not pronta:
+            _ficha(saida).unlink(missing_ok=True)
+            _codificar(exe, audio, saida, inicio, passo)
+            ficha["bytes"] = saida.stat().st_size
+            _gravar_atomico(_ficha(saida), json.dumps(ficha))
         pedacos.append((saida, inicio))
         inicio += passo
         i += 1
@@ -116,7 +153,8 @@ def estimar_custo(duracao_s: float, cfg: Config) -> float:
 def _codigo_lingua(nome: str | None) -> str:
     if not nome:
         return ""
-    nome = nome.strip().lower()
+    nome = re.split(r"[-_]", nome.strip().lower())[0]  # "pt-BR" -> "pt"
+    nome = _CODIGOS_ANTIGOS.get(nome, nome)
     if len(nome) == 2:
         return nome
     return _LINGUAS.get(nome, nome)
@@ -146,11 +184,16 @@ def _chamar(cliente: httpx.Client, cfg: Config, arquivo: Path, lingua: str | Non
                 url, headers={"Authorization": f"Bearer {chave}"}, data=dados,
                 files={"file": (arquivo.name, conteudo, "audio/flac")},
             )
+        except httpx.DecodingError as e:
+            raise _resposta_invalida() from e
         except httpx.TransportError:
             ultimo, pedido, limitado = "falha de conexão", None, False
             continue
         if r.status_code == 200:
-            return r.json()
+            try:
+                return r.json()
+            except ValueError as e:
+                raise _resposta_invalida() from e
         pedido = _retry_after(r)
         limitado = r.status_code == 429
         if limitado and pedido is not None and pedido > DESISTIR_SE_ESPERA:
@@ -168,6 +211,24 @@ def _chamar(cliente: httpx.Client, cfg: Config, arquivo: Path, lingua: str | Non
     raise ErroTranscricao(
         f"A transcrição falhou depois de várias tentativas: {ultimo}. Tente novamente mais tarde."
     )
+
+
+def _resposta_invalida() -> ErroTranscricao:
+    return ErroTranscricao(
+        "O serviço de transcrição devolveu uma resposta inválida. Tente novamente em alguns minutos."
+    )
+
+
+def _conferir(resp: object) -> None:
+    """Levanta ErroTranscricao se a resposta nao tem o formato esperado (verbose_json)."""
+    if not isinstance(resp, dict) or not ("segments" in resp or "words" in resp):
+        raise _resposta_invalida()
+    if not isinstance(resp.get("language") or "", str):
+        raise _resposta_invalida()
+    try:
+        _montar(resp, 0.0)
+    except (AttributeError, KeyError, TypeError, ValueError) as e:
+        raise _resposta_invalida() from e
 
 
 def _montar(resp: dict, desloc: float) -> list[Segmento]:
@@ -201,13 +262,26 @@ def _pedaco(cliente: httpx.Client, cfg: Config, arq: Path, desloc: float, lingua
     if guardado.exists():
         try:
             d = json.loads(guardado.read_text(encoding="utf-8"))
-            if d.get("chave") == chave and isinstance(d.get("resposta"), dict):
+            if d.get("chave") == chave:
+                _conferir(d.get("resposta"))
                 return d["resposta"]
-        except (ValueError, OSError, AttributeError):
+        except (ValueError, OSError, AttributeError, ErroTranscricao):
             pass  # corrompido: pede de novo
     resp = _chamar(cliente, cfg, arq, lingua)
+    _conferir(resp)  # antes de guardar: resposta invalida nao pode ficar no cache
     _gravar_atomico(guardado, json.dumps({"chave": chave, "resposta": resp}, ensure_ascii=False))
     return resp
+
+
+def _dividir(audio: Path, pasta: Path) -> list[tuple[Path, float]]:
+    """Pedacos de 20 min; de 10 min se algum passar do limite de envio."""
+    ficha = _ler_ficha(pasta / "pedaco_000.flac")
+    # se a rodada anterior deste audio ja precisou de 10 min, nao recodifica tudo em 20 de novo
+    if ficha.get("max_min") != 10 or not audio.exists() or ficha.get("origem") != _origem(audio):
+        pedacos = partir_audio(audio, pasta)
+        if not any(p.stat().st_size > LIMITE_BYTES for p, _ in pedacos):
+            return pedacos
+    return partir_audio(audio, pasta, max_min=10)
 
 
 def transcrever(
@@ -223,13 +297,18 @@ def transcrever(
     cache = pasta / "transcricao.json"
     if cache.exists():
         try:
-            return Transcricao.from_json(cache.read_text(encoding="utf-8"))
-        except (ValueError, KeyError, TypeError, OSError):
+            pronta = Transcricao.from_json(cache.read_text(encoding="utf-8"))
+            pronta.lingua = _codigo_lingua(pronta.lingua) or "pt"
+            return pronta
+        except (ValueError, KeyError, TypeError, AttributeError, OSError):
             pass  # cache corrompido (ex.: o Mac desligou no meio da gravacao): refaz
 
-    pedacos = partir_audio(audio, pasta / "pedacos")
-    if any(p.stat().st_size > LIMITE_BYTES for p, _ in pedacos):
-        pedacos = partir_audio(audio, pasta / "pedacos", max_min=10)
+    # codigo que a API aceita (2 letras); "und", nomes desconhecidos etc.: deixa detectar
+    lingua = _codigo_lingua(lingua)
+    if len(lingua) != 2:
+        lingua = ""
+
+    pedacos = _dividir(Path(audio), pasta / "pedacos")
 
     proprio = cliente is None
     cliente = cliente or httpx.Client(timeout=httpx.Timeout(600.0, connect=30.0))
