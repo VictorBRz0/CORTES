@@ -1,4 +1,5 @@
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -295,3 +296,198 @@ def test_estilo_invalido(cliente, casa, ruim, campo):
     r = cliente.put("/api/estilo", json=ruim)
     assert r.status_code == 422 and campo in r.json()["erro"].lower()
     assert not (casa / "estilo.json").exists()
+
+
+# ---------------------------------------------------------------- corridas entre fila e edição
+
+class Segurador:
+    """Troca regerar/promover por versões que ficam paradas até o Event `solta` ser solto, e faz pedidos
+    em paralelo. No fim do teste solta tudo e espera os pedidos, mesmo se uma asserção falhou: um pedido
+    ainda pendurado quando o TestClient fecha trava o teste em vez de deixá-lo falhar."""
+
+    def __init__(self, monkeypatch):
+        self.monkeypatch, self.soltas, self.threads = monkeypatch, [], []
+
+    def __call__(self, nome):
+        entrou, solta = threading.Event(), threading.Event()
+        self.soltas.append(solta)
+
+        def acao(tr, *_args):
+            entrou.set()
+            solta.wait(5)
+            return tr.pasta / "cortes" / "01-x.mp4"
+
+        self.monkeypatch.setattr(web, nome, acao)
+        return entrou, solta
+
+    def pedir(self, cliente, caminho, **kw):
+        resp = {}
+        t = threading.Thread(target=lambda: resp.update(r=cliente.post(caminho, **kw)))
+        self.threads.append(t)
+        t.start()
+        return t, resp
+
+    def fim(self):
+        for solta in self.soltas:
+            solta.set()
+        for t in self.threads:
+            t.join(10)
+
+
+@pytest.fixture
+def segurar(cliente, monkeypatch):
+    s = Segurador(monkeypatch)
+    yield s
+    s.fim()
+
+
+def _falhar_proxima(falso):
+    """A próxima rodada falha no download, sem tocar na pasta (como o rodar de verdade)."""
+    def rodar(tr, cfg_, avisar):
+        falso["rodados"].append(tr.id)
+        tr.estado, tr.mensagem = "erro", "Não consegui baixar o vídeo."
+        avisar(tr)
+    return rodar
+
+
+def test_tentar_recusa_enquanto_regera(cliente, falso, segurar):
+    id_ = _novo(cliente)
+    _esperar(cliente, id_, ("pronto",))
+    cliente.app.state.central.trabalhos[id_].estado = "erro"  # pode tentar de novo
+    entrou, solta = segurar("regerar")
+    t, resp = segurar.pedir(cliente, "/api/trabalhos/%s/cortes/1" % id_, json={"mudancas": {}})
+    assert entrou.wait(5)
+    r = cliente.post("/api/trabalhos/%s/tentar" % id_)
+    assert r.status_code == 409 and "Espere" in r.json()["erro"]
+    assert falso["rodados"] == [id_]
+    solta.set()
+    t.join(5)
+    assert resp["r"].status_code == 200
+    assert cliente.post("/api/trabalhos/%s/tentar" % id_).status_code == 200
+    _esperar(cliente, id_, ("pronto",))
+
+
+def test_tentar_recusa_quando_outro_da_mesma_pasta_regera(cliente, monkeypatch, falso, segurar):
+    a = _novo(cliente)
+    _esperar(cliente, a, ("pronto",))
+    monkeypatch.setattr(web, "rodar", _falhar_proxima(falso))
+    b = _novo(cliente, link="https://youtu.be/abc123")  # o mesmo vídeo, por outro link
+    _esperar(cliente, b, ("erro",))
+    central = cliente.app.state.central
+    central.trabalhos[b].pasta = central.trabalhos[a].pasta  # b já usou a pasta do vídeo antes
+    entrou, solta = segurar("promover")
+    t, resp = segurar.pedir(cliente, "/api/trabalhos/%s/quase/0" % a)
+    assert entrou.wait(5)
+    r = cliente.post("/api/trabalhos/%s/tentar" % b)
+    assert r.status_code == 409 and "vídeo" in r.json()["erro"]
+    solta.set()
+    t.join(5)
+    assert resp["r"].status_code == 200
+
+
+def test_worker_espera_a_pasta_ficar_livre(cliente, falso, segurar):
+    a = _novo(cliente)
+    _esperar(cliente, a, ("pronto",))
+    entrou, solta = segurar("regerar")
+    t, resp = segurar.pedir(cliente, "/api/trabalhos/%s/cortes/1" % a, json={"mudancas": {}})
+    assert entrou.wait(5)
+    b = _novo(cliente)  # mesmo vídeo: cairia na pasta que está sendo editada
+    time.sleep(0.3)
+    assert falso["rodados"] == [a]
+    assert cliente.get("/api/trabalhos/%s" % b).json()["estado"] == "fila"
+    solta.set()
+    t.join(5)
+    assert resp["r"].status_code == 200
+    _esperar(cliente, b, ("pronto",))  # não se perdeu
+    assert falso["rodados"] == [a, b]
+
+
+def test_worker_nao_trava_os_outros_enquanto_espera(cliente, falso, segurar):
+    a = _novo(cliente)
+    _esperar(cliente, a, ("pronto",))
+    entrou, solta = segurar("regerar")
+    t, resp = segurar.pedir(cliente, "/api/trabalhos/%s/cortes/1" % a, json={"mudancas": {}})
+    assert entrou.wait(5)
+    b = _novo(cliente)
+    outro = "https://www.youtube.com/watch?v=outro"
+    c = _novo(cliente, link=outro)
+    _esperar(cliente, c, ("pronto",))  # outro vídeo passa na frente
+    assert cliente.get("/api/trabalhos/%s" % b).json()["estado"] == "fila"
+    solta.set()
+    t.join(5)
+    _esperar(cliente, b, ("pronto",))
+
+
+# ---------------------------------------------------------------- promover confere o momento
+
+def test_promover_confere_ini(cliente, monkeypatch):
+    id_ = _novo(cliente)
+    _esperar(cliente, id_, ("pronto",))
+    chamadas = []
+    monkeypatch.setattr(web, "promover", lambda tr, k, cfg_: chamadas.append(k) or tr.pasta / "cortes" / "x.mp4")
+    r = cliente.post("/api/trabalhos/%s/quase/0" % id_, params={"ini": 150})
+    assert r.status_code == 409 and r.json()["erro"] == "A lista mudou; recarregue a página."
+    r = cliente.post("/api/trabalhos/%s/quase/3" % id_, params={"ini": 200})
+    assert r.status_code == 409 and "recarregue" in r.json()["erro"]
+    assert chamadas == []
+    assert cliente.post("/api/trabalhos/%s/quase/0" % id_, params={"ini": 200.005}).status_code == 200
+    assert cliente.post("/api/trabalhos/%s/quase/0" % id_, params={"ini": 200}).status_code == 200
+    assert cliente.post("/api/trabalhos/%s/quase/0" % id_).status_code == 200  # sem ini: como antes
+    assert chamadas == [0, 0, 0]
+    assert cliente.post("/api/trabalhos/%s/quase/0" % id_, params={"ini": "x"}).status_code == 422
+
+
+# ---------------------------------------------------------------- cortes de outra rodada não aparecem
+
+def test_erro_nao_mostra_cortes_da_rodada_anterior(cliente, monkeypatch, falso):
+    a = _novo(cliente)
+    d = _esperar(cliente, a, ("pronto",))
+    pasta = Path(d["pasta"])
+    antigo = time.time() - 60
+    for nome in ("momentos.json", "quase.json"):
+        os.utime(pasta / nome, (antigo, antigo))
+
+    def falha_na_pasta(tr, cfg_, avisar):  # já tinha a pasta do vídeo; falha ao transcrever
+        tr.pasta = pasta
+        tr.estado, tr.mensagem = "erro", "A transcrição falhou."
+        avisar(tr)
+
+    monkeypatch.setattr(web, "rodar", falha_na_pasta)
+    b = _novo(cliente)
+    d = _esperar(cliente, b, ("erro",))
+    assert d["pasta"] == str(pasta)
+    assert d["momentos"] == [] and d["quase"] == []
+    assert [m["n"] for m in cliente.get("/api/trabalhos/%s" % a).json()["momentos"]] == [1]  # pronto: mostra
+
+
+def test_erro_mostra_cortes_gravados_nesta_rodada(cliente, monkeypatch):
+    def todos_falharam(tr, cfg_, avisar):
+        pasta = cfg_.pasta_saida / "abc123"
+        pasta.mkdir(parents=True, exist_ok=True)
+        m = dict(_momento(1, "X", None), erro="O render falhou.")
+        (pasta / "momentos.json").write_text(json.dumps([m]), encoding="utf-8")
+        futuro = time.time() + 1  # o relógio do disco pode andar em passos maiores que o do Python
+        os.utime(pasta / "momentos.json", (futuro, futuro))
+        tr.pasta = pasta
+        tr.estado, tr.mensagem = "erro", "O render falhou."
+        avisar(tr)
+
+    monkeypatch.setattr(web, "rodar", todos_falharam)
+    id_ = _novo(cliente)
+    d = _esperar(cliente, id_, ("erro",))
+    assert [m["erro"] for m in d["momentos"]] == ["O render falhou."]
+
+
+def test_inicio_da_rodada_sobrevive_ao_reinicio(cfg, casa, falso):
+    with TestClient(web.criar_app(obter_config=lambda: cfg), base_url="http://127.0.0.1") as c:
+        a = _novo(c)
+        pasta = Path(_esperar(c, a, ("pronto",))["pasta"])
+    salvo = json.loads((casa / "trabalhos.json").read_text(encoding="utf-8"))
+    assert salvo[0]["inicio"] > 0
+    antigo = salvo[0]["inicio"] - 60
+    os.utime(pasta / "momentos.json", (antigo, antigo))
+    salvo[0]["estado"] = "cortando"  # parou no meio: vira "erro" ao reabrir
+    (casa / "trabalhos.json").write_text(json.dumps(salvo), encoding="utf-8")
+    with TestClient(web.criar_app(obter_config=lambda: cfg), base_url="http://127.0.0.1") as c:
+        d = c.get("/api/trabalhos/%s" % a).json()
+        assert d["estado"] == "erro" and d["momentos"] == []
