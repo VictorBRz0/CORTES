@@ -205,9 +205,13 @@ def baixar_trecho(info: dict, pasta: Path, n: int, ini: float, fim: float, cooki
     destino_dir.mkdir(parents=True, exist_ok=True)
     a, b = max(0.0, ini - MARGEM), fim + MARGEM
     secao = "*%s-%s" % (_relogio(math.floor(a)), _relogio(math.ceil(b)))
-    r = _ytdlp(["-f", FORMATO_VIDEO, "--download-sections", secao, "--force-keyframes-at-cuts",
-                "--merge-output-format", "mp4", "--remux-video", "mp4", "-o", str(destino_dir / ("%02d.%%(ext)s" % n)), info["link"]],
-               cookies, TEMPO_TRECHO)
-    if r.returncode or not destino.exists():
-        raise _erro_de(r, "baixar o trecho %d" % n)
+    try:
+        r = _ytdlp(["-f", FORMATO_VIDEO, "--download-sections", secao, "--force-keyframes-at-cuts",
+                    "--merge-output-format", "mp4", "--remux-video", "mp4",
+                    "-o", str(destino_dir / ("%02d.%%(ext)s" % n)), info["link"]], cookies, TEMPO_TRECHO)
+        if r.returncode or not destino.exists():
+            raise _erro_de(r, "baixar o trecho %d" % n)
+    except ErroDownload:
+        destino.unlink(missing_ok=True)  # parcial: a próxima tentativa não pode aproveitar
+        raise
     return destino

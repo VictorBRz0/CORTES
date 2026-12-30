@@ -389,3 +389,21 @@ def test_trecho_com_codigo_de_erro_e_arquivo_presente_vira_erro(monkeypatch, tmp
     _runner(monkeypatch, fn)
     with pytest.raises(ErroDownload):
         baixar.baixar_trecho({"link": "l"}, tmp_path, 5, 100.0, 130.0)
+
+
+@pytest.mark.parametrize("estoura_tempo", [False, True])
+def test_trecho_que_falha_apaga_o_parcial(monkeypatch, tmp_path, estoura_tempo):
+    destino = tmp_path / "trechos" / "06.mp4"
+
+    def fn(a):
+        destino.write_bytes(b"x" * 200000)
+        if estoura_tempo:
+            raise ErroDownload("O download demorou demais")
+        return _ok(erro="ERROR: interrompido", codigo=1)
+
+    chamadas = _runner(monkeypatch, fn)
+    for _ in range(2):  # a segunda tentativa baixa de novo, sem aproveitar o arquivo quebrado
+        with pytest.raises(ErroDownload):
+            baixar.baixar_trecho({"link": "l"}, tmp_path, 6, 100.0, 130.0)
+        assert not destino.exists()
+    assert len(chamadas) == 2
