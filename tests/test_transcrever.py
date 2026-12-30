@@ -565,25 +565,74 @@ def test_cache_de_pedaco_depende_do_conteudo(monkeypatch, tmp_path):
 
 
 @sem_ffmpeg
-@pytest.mark.parametrize("segundos", [10, None])
-def test_pedaco_com_duracao_errada_e_rejeitado(monkeypatch, tmp_path, segundos):
+def test_pedaco_que_nem_abre_e_rejeitado(monkeypatch, tmp_path):
     src = _audio_real(tmp_path, 30)
     original = t.subprocess.run
 
-    def encurta(cmd, *a, **k):
+    def estraga(cmd, *a, **k):
         if "-c:a" not in cmd:
             return original(cmd, *a, **k)
-        if segundos is None:  # ffmpeg "deu certo" mas o arquivo é ilegível
-            t.Path(cmd[-1]).write_bytes(b"lixo")
-            return subprocess.CompletedProcess(cmd, 0, "", "")
-        cmd = list(cmd)
-        cmd[cmd.index("-t") + 1] = str(segundos)
-        return original(cmd, *a, **k)
+        t.Path(cmd[-1]).write_bytes(b"lixo")  # ffmpeg "deu certo" mas o arquivo é ilegível
+        return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    monkeypatch.setattr(t.subprocess, "run", encurta)
-    with pytest.raises(t.ErroTranscricao, match="incompleto"):
+    monkeypatch.setattr(t.subprocess, "run", estraga)
+    with pytest.raises(t.ErroTranscricao, match="corrompido"):
         t.partir_audio(src, tmp_path / "p")
     assert list((tmp_path / "p").iterdir()) == []
+
+
+def _lavfi(destino, *args):
+    subprocess.run([shutil.which("ffmpeg"), "-v", "error", "-y", *args, str(destino)], check=True)
+    return destino
+
+
+def _video_com_audio_curto(tmp_path, video_s, audio_s):
+    return _lavfi(tmp_path / "curto.mp4",
+                  "-f", "lavfi", "-i", f"color=s=64x64:d={video_s}",
+                  "-f", "lavfi", "-i", f"sine=sample_rate=8000:duration={audio_s}",
+                  "-c:v", "mpeg4", "-c:a", "aac")
+
+
+@sem_ffmpeg
+def test_audio_mais_curto_que_o_conteiner_e_aceito(monkeypatch, tmp_path, caplog):
+    src = _video_com_audio_curto(tmp_path, 30, 20)
+    pedacos = t.partir_audio(src, tmp_path / "p")
+    assert [d for _, d in pedacos] == [0]
+    assert t._duracao(pedacos[0][0]) == pytest.approx(20, abs=0.5)
+    ficha = json.loads(pedacos[0][0].with_suffix(".corte.json").read_text(encoding="utf-8"))
+    assert ficha["duracao"] == pytest.approx(20, abs=0.5)  # a medida, não a esperada
+    assert "de áudio" in caplog.text
+    feitas = _espiar_codificacoes(monkeypatch)
+    assert t.partir_audio(src, tmp_path / "p") == pedacos
+    assert feitas == []
+
+
+@sem_ffmpeg
+def test_trecho_final_sem_audio_nenhum_e_ignorado(tmp_path):
+    src = _video_com_audio_curto(tmp_path, 150, 70)
+    assert [d for _, d in t.partir_audio(src, tmp_path / "p", max_min=1)] == [0, 60]
+
+
+@sem_ffmpeg
+def test_nenhum_audio_no_arquivo_e_erro(monkeypatch, tmp_path):
+    src = _audio_real(tmp_path, 30)
+    monkeypatch.setattr(t, "_medir", lambda p: 0.0)
+    with pytest.raises(t.ErroTranscricao, match="Não encontrei áudio"):
+        t.partir_audio(src, tmp_path / "p")
+
+
+@sem_ffmpeg
+def test_buraco_nos_tempos_vira_silencio(tmp_path):
+    # som de 0 a 10 s e de 15 a 30 s, sem nada (nem silêncio) no meio
+    src = _lavfi(tmp_path / "buraco.mka", "-f", "lavfi", "-i", "sine=sample_rate=8000:duration=30",
+                 "-af", "aselect='not(between(t,10,15))'", "-c:a", "aac")
+    pedacos = t.partir_audio(src, tmp_path / "p")
+    assert t._duracao(pedacos[0][0]) == pytest.approx(30, abs=0.5)
+    r = subprocess.run(
+        [shutil.which("ffmpeg"), "-i", str(pedacos[0][0]), "-af", "silencedetect=d=1", "-f",
+         "null", "-"], capture_output=True, text=True, check=True)
+    ini, fim = (float(r.stderr.split(f"silence_{x}: ")[1].split()[0]) for x in ("start", "end"))
+    assert (ini, fim) == (pytest.approx(10, abs=0.5), pytest.approx(15, abs=0.5))
 
 
 @sem_ffmpeg

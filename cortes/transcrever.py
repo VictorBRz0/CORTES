@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -17,9 +18,11 @@ import httpx
 from cortes.config import Config
 from cortes.tipos import Palavra, Segmento, Transcricao
 
+_log = logging.getLogger(__name__)
+
 LIMITE_BYTES = 24 * 1024 * 1024
 TENTATIVAS_EXTRAS = 4
-FOLGA_DURACAO = 2.0  # diferenca aceita na duracao de um pedaco (s)
+FOLGA_DURACAO = 2.0  # pedaco mais curto que o esperado alem disso gera aviso (s)
 ESPERA_MAXIMA = 60.0  # teto de cada espera entre tentativas (s)
 DESISTIR_SE_ESPERA = 300.0  # Retry-After maior que isso: nao adianta insistir agora
 ESPERA_PADRAO_LIMITE = 15 * 60  # palpite quando o servico nao diz quanto esperar
@@ -129,30 +132,38 @@ def _origem(audio: Path) -> list[int]:
     return [info.st_size, info.st_mtime_ns]
 
 
-def _conferir_duracao(flac: Path, esperada: float) -> None:
-    if esperada <= FOLGA_DURACAO:
-        return  # sobra minuscula no fim do audio: pode sair ate vazia
-    try:
-        certa = abs(_duracao(flac) - esperada) <= FOLGA_DURACAO
-    except ErroTranscricao:
-        certa = False
-    if not certa:
-        raise ErroTranscricao("O áudio preparado para a transcrição ficou incompleto (ffmpeg).")
+def _medir(flac: Path) -> float | None:
+    """Duracao em segundos; 0 se abre mas nao tem amostras; None se nem abre."""
+    r = subprocess.run([_ffmpeg(), "-i", str(flac)], capture_output=True, text=True)
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", r.stderr)
+    if m:
+        return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
+    # FLAC sem amostras sai como "N/A"; lixo com extensao .flac tambem, dai conferir a assinatura
+    with flac.open("rb") as f:
+        abre = f.read(4) == b"fLaC"
+    return 0.0 if abre and re.search(r"Duration:\s*N/A", r.stderr) else None
 
 
-def _codificar(exe: str, audio: Path, saida: Path, inicio: float, passo: int,
-               esperada: float) -> None:
+def _codificar(exe: str, audio: Path, saida: Path, inicio: float, passo: int) -> float:
+    """Gera o pedaco e devolve a duracao medida (0 = nao ha audio nesse trecho)."""
     tmp = saida.with_name(saida.stem + ".tmp.flac")
     try:
         r = subprocess.run(
             [exe, "-v", "error", "-y", "-ss", str(inicio), "-t", str(passo), "-i", str(audio),
-             "-vn", "-ac", "1", "-ar", "16000", "-c:a", "flac", str(tmp)],
+             # preenche com silencio os buracos nos tempos (comum em replay de live):
+             # sem isso as legendas depois do buraco saem adiantadas
+             "-vn", "-af", "aresample=async=1:first_pts=0",
+             "-ac", "1", "-ar", "16000", "-c:a", "flac", str(tmp)],
             capture_output=True, text=True,
         )
         if r.returncode != 0:
             raise ErroTranscricao("Falha ao preparar o áudio para a transcrição (ffmpeg).")
-        _conferir_duracao(tmp, esperada)
-        os.replace(tmp, saida)
+        duracao = _medir(tmp)
+        if duracao is None:
+            raise ErroTranscricao("O áudio preparado para a transcrição saiu corrompido (ffmpeg).")
+        if duracao > 0:
+            os.replace(tmp, saida)
+        return duracao
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -169,17 +180,29 @@ def partir_audio(audio: Path, pasta: Path, max_min: int = 20) -> list[tuple[Path
     inicio, i = 0.0, 0
     while inicio < total:
         saida = pasta / f"pedaco_{i:03d}.flac"
+        esperada = min(float(passo), total - inicio)
         ficha = {"origem": _origem(audio), "max_min": max_min, "inicio": inicio,
-                 "duracao": min(float(passo), total - inicio)}
-        pronta = saida.exists() and _ler_ficha(saida) == {**ficha, "bytes": saida.stat().st_size}
-        if not pronta:
+                 "esperada": esperada}
+        anotada = _ler_ficha(saida)
+        medida = anotada.pop("duracao", None)
+        if not (saida.exists() and anotada == {**ficha, "bytes": saida.stat().st_size}
+                and _medir(saida) == medida):
             _ficha(saida).unlink(missing_ok=True)
-            _codificar(exe, audio, saida, inicio, passo, ficha["duracao"])
-            ficha["bytes"] = saida.stat().st_size
-            _gravar_atomico(_ficha(saida), json.dumps(ficha))
-        pedacos.append((saida, inicio))
+            medida = _codificar(exe, audio, saida, inicio, passo)
+            if medida > 0:
+                ficha.update(duracao=medida, bytes=saida.stat().st_size)
+                _gravar_atomico(_ficha(saida), json.dumps(ficha))
+        if medida <= 0:
+            _log.warning("Sem áudio a partir de %.0f s; trecho ignorado.", inicio)
+        else:
+            if medida < esperada - FOLGA_DURACAO:
+                _log.warning("O trecho a partir de %.0f s tem só %.0f s de áudio (esperado: %.0f s).",
+                             inicio, medida, esperada)
+            pedacos.append((saida, inicio))
         inicio += passo
         i += 1
+    if not pedacos:
+        raise ErroTranscricao("Não encontrei áudio para transcrever no arquivo baixado.")
     return pedacos
 
 
