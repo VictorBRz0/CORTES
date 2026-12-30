@@ -136,7 +136,7 @@ async function verConfig() {
 
 function quantos() { return Number($("#quantos").value || $("#quantos").textContent) || 3; }
 
-$$(".passo-btn").forEach((b) => b.addEventListener("click", () => {
+$$(".passo-btn[data-passo]").forEach((b) => b.addEventListener("click", () => {
   const n = Math.min(10, Math.max(1, quantos() + Number(b.dataset.passo)));
   $("#quantos").value = n;
   $("#quantos").textContent = n;
@@ -315,8 +315,24 @@ function fecharRevisao() {
   estado.aberto = null;
   estado.detalhe = null;
   estado.assinatura = "";
+  $$("#revisao .corte").forEach(desmontar);
   $("#revisao").hidden = true;
   $("#revisao").replaceChildren();
+}
+
+// O que cada cartão precisa desligar quando sai da página (o observador da imagem da câmera).
+const desmontes = new WeakMap();
+function desmontar(no) {
+  const f = desmontes.get(no);
+  if (f) { desmontes.delete(no); f(); }
+}
+
+// Põe `filhos` em `pai`, nessa ordem, sem tirar do lugar os nós que já estão certos:
+// assim um campo em edição não perde o foco nem o vídeo para de tocar.
+function colocar(pai, filhos) {
+  const ficam = new Set(filhos);
+  Array.from(pai.children).forEach((c) => { if (!ficam.has(c)) c.remove(); });
+  filhos.forEach((f, i) => { if (pai.children[i] !== f) pai.insertBefore(f, pai.children[i] || null); });
 }
 
 async function abrir(id, rolar = true) {
@@ -352,10 +368,13 @@ async function atualizarDetalhe(forcar = false) {
   }
 }
 
+// Redesenha a revisão aproveitando os cartões que não mudaram: o que a pessoa editou
+// num corte não se perde quando outro corte é regerado ou um "quase" vira corte.
 function desenharRevisao(d) {
   const sec = $("#revisao");
   sec.hidden = false;
   const editavel = d.estado === "pronto" || d.estado === "erro";
+  const antigos = new Map($$(".cortes > .corte", sec).map((no) => [no.dataset.n, no]));
   const topo = el("div", { class: "revisao-topo" },
     el("div", {},
       el("h2", { text: nomeDoTrabalho(d) }),
@@ -363,8 +382,21 @@ function desenharRevisao(d) {
         (d.momentos.length === 1 ? "1 corte." : d.momentos.length + " cortes.") +
         (editavel ? "" : " Ainda montando: dá para editar quando terminar.") })),
     el("button", { type: "button", class: "btn-mini", text: "Fechar", onclick: fecharRevisao }));
-  const cortes = el("div", { class: "cortes" });
-  d.momentos.forEach((m) => cortes.append(montarCorte(d, m, editavel)));
+  const cortes = $(".cortes", sec) || el("div", { class: "cortes" });
+  const cartoes = d.momentos.map((m) => {
+    const chave = JSON.stringify([d.id, editavel, m]);
+    let no = antigos.get(String(m.n));
+    if (no && no.dataset.chave === chave) {
+      antigos.delete(String(m.n));
+    } else {
+      no = montarCorte(d, m, editavel);
+      no.dataset.n = String(m.n);
+      no.dataset.chave = chave;
+    }
+    return no;
+  });
+  antigos.forEach(desmontar);
+  colocar(cortes, cartoes);
   const partes = [topo];
   if (d.momentos.length) {
     partes.push(cortes);
@@ -373,8 +405,16 @@ function desenharRevisao(d) {
       ? "Nenhum corte saiu desse vídeo. Se tiver algum momento na lista abaixo, você pode gerar mesmo assim."
       : "Os cortes aparecem aqui assim que forem montados." }));
   }
-  if (d.quase.length) partes.push(montarQuase(d, editavel));
-  sec.replaceChildren(...partes);
+  if (d.quase.length) {
+    const chave = JSON.stringify([d.id, editavel, d.quase]);
+    let quase = $(":scope > .quase", sec);
+    if (!quase || quase.dataset.chave !== chave) {
+      quase = montarQuase(d, editavel);
+      quase.dataset.chave = chave;
+    }
+    partes.push(quase);
+  }
+  colocar(sec, partes);
 }
 
 function montarQuase(d, editavel) {
@@ -394,7 +434,8 @@ function montarQuase(d, editavel) {
       status.className = "regerar-status";
       status.textContent = "Gerando o corte… isso pode levar alguns minutos.";
       try {
-        const r = await api("POST", "/api/trabalhos/" + d.id + "/quase/" + k);
+        // `ini` deixa o servidor conferir que o item k ainda é este momento (409 se a lista mudou).
+        const r = await api("POST", "/api/trabalhos/" + d.id + "/quase/" + k + "?" + new URLSearchParams({ ini: String(q.ini) }));
         avisar("Corte gerado e adicionado à lista.");
         estado.detalhe = r.trabalho;
         estado.assinatura = assinaturaDe(r.trabalho);
@@ -548,7 +589,12 @@ function montarCorte(d, m, editavel) {
   if (m.quadro) {
     img.src = m.quadro;
     img.addEventListener("load", mostrarCaixa);
-    window.addEventListener("resize", mostrarCaixa);
+    // Acompanha o tamanho da imagem na tela (janela, coluna, fonte); desligado quando o cartão sai.
+    if (typeof ResizeObserver === "function") {
+      const obs = new ResizeObserver(() => mostrarCaixa());
+      obs.observe(img);
+      desmontes.set(no, () => obs.disconnect());
+    }
   } else {
     img.remove();
     quadro.classList.add("sem-imagem");
@@ -691,7 +737,15 @@ function desenharEstilo() {
   const mudou = !mesmoEstilo(e, estilo.salvo);
   $("#salvar-estilo").disabled = !mudou;
   const st = $("#estilo-status");
-  if (mudou) { st.className = "regerar-status"; st.textContent = "Mudanças ainda não salvas."; }
+  if (mudou) {
+    st.className = "regerar-status";
+    st.textContent = "Mudanças ainda não salvas.";
+    st.dataset.pendente = "1";
+  } else if (st.dataset.pendente) {
+    // voltou ao que está salvo: não há mais nada pendente
+    st.textContent = "";
+    delete st.dataset.pendente;
+  }
 }
 
 async function carregarEstilo() {
@@ -733,11 +787,13 @@ $("#form-estilo").addEventListener("submit", async (ev) => {
     estilo.salvo = await api("PUT", "/api/estilo", estilo.atual);
     estilo.atual = { ...estilo.salvo };
     desenharEstilo();
+    delete st.dataset.pendente;
     st.className = "regerar-status bom";
     st.textContent = "Salvo. Vale para os próximos cortes e para o que você regerar.";
   } catch (e) {
     st.className = "regerar-status ruim";
     st.textContent = e.message;
+    delete st.dataset.pendente;
     $("#salvar-estilo").disabled = false;
   }
 });
@@ -745,12 +801,17 @@ $("#form-estilo").addEventListener("submit", async (ev) => {
 // ------------------------------------------------------------ laço
 
 async function ciclo() {
-  await atualizarLista();
-  const aberto = estado.trabalhos.find((t) => t.id === estado.aberto);
-  if (aberto && (RODANDO.includes(aberto.estado) || !estado.detalhe || estado.detalhe.estado !== aberto.estado)) {
-    await atualizarDetalhe();
+  try {
+    await atualizarLista();
+    const aberto = estado.trabalhos.find((t) => t.id === estado.aberto);
+    if (aberto && (RODANDO.includes(aberto.estado) || !estado.detalhe || estado.detalhe.estado !== aberto.estado)) {
+      await atualizarDetalhe();
+    }
+  } catch (e) {
+    console.error("Falha ao atualizar a página:", e);  // a próxima volta tenta de novo
+  } finally {
+    setTimeout(ciclo, 1500);
   }
-  setTimeout(ciclo, 1500);
 }
 
 verConfig();
