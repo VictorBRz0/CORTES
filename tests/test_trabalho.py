@@ -436,3 +436,205 @@ def test_regerar_mesma_lingua_usa_cache_sem_palavras(cfg, etapas):
     antes = etapas["blocos"]
     tb.regerar(tr, 1, {"gancho": "OUTRO"}, cfg)
     assert etapas["blocos"] == antes
+
+
+# ---------------------------------------------------------------- onda F
+
+def test_rodar_de_novo_sem_gancho_mantem_gancho_editado(cfg, etapas):
+    tr, _ = _rodar(cfg, gancho=False)
+    tb.regerar(tr, 1, {"gancho": "MEU GANCHO"}, cfg)
+    antes = json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8"))
+    assert antes[0]["editado"] is True and antes[0]["arquivo"] == "cortes/01-x-v2.mp4"
+    feitos = len(etapas["montar"])
+    tr2, _ = _rodar(cfg, gancho=False)
+    assert tr2.estado == "pronto" and len(etapas["montar"]) == feitos
+    depois = json.loads((tr2.pasta / "momentos.json").read_text(encoding="utf-8"))
+    assert depois[0]["gancho"] == "MEU GANCHO"
+    assert depois == antes  # a entrada de um corte já entregue não muda
+
+
+def test_rodar_de_novo_sem_gancho_refaz_corte_apagado_com_gancho_editado(cfg, etapas):
+    tr, _ = _rodar(cfg, gancho=False)
+    v2 = tb.regerar(tr, 1, {"gancho": "MEU GANCHO"}, cfg)
+    v2.unlink()
+    (tr.pasta / "cortes" / "01-x.mp4").unlink()
+    _rodar(cfg, gancho=False)
+    m, *_ = etapas["montar"][-1]
+    assert m.n == 1 and m.gancho == "MEU GANCHO"
+    momentos = json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8"))
+    assert momentos[0]["gancho"] == "MEU GANCHO" and momentos[0]["editado"] is True
+
+
+def test_regerar_recalcula_legenda_quando_muda_palavras_por_vez(cfg, etapas, monkeypatch, casa):
+    palavras = []
+
+    def blocos_do_corte(m, t, lingua_saida, cfg_, palavras_por_bloco=3, cliente=None):
+        palavras.append((palavras_por_bloco, lingua_saida))
+        return [Bloco("oi", 0.0, 1.0, [Palavra("oi", 0.0, 1.0)])]
+    monkeypatch.setattr(tb, "blocos_do_corte", blocos_do_corte)
+    tr, _ = _rodar(cfg)
+    assert palavras == [(3, "pt"), (3, "pt")]
+    casa.mkdir(parents=True)
+    (casa / "estilo.json").write_text(json.dumps({"palavras_por_bloco": 2}), encoding="utf-8")
+    tb.regerar(tr, 1, {"gancho": "OUTRO"}, cfg)
+    assert palavras[-1] == (2, "pt") and len(palavras) == 3
+    tb.regerar(tr, 1, {"gancho": "MAIS UM"}, cfg)
+    assert len(palavras) == 3  # mesmo palavras por vez: o cache serve
+    tr.lingua_saida = "en"
+    tb.regerar(tr, 1, {"gancho": "E OUTRO"}, cfg)
+    assert palavras[-1] == (2, "en") and len(palavras) == 4
+
+
+def test_trecho_apagado_com_faixa_valida_atualiza_a_faixa(cfg, etapas):
+    tr, _ = _rodar(cfg)
+    tb.regerar(tr, 1, {"ini_delta": -5.0}, cfg)  # baixa [93, 132]
+    tb.regerar(tr, 1, {"ini_delta": 4.0}, cfg)  # 99..130: ainda dentro, reaproveita
+    assert json.loads((tr.pasta / "trechos" / "01.json").read_text()) == [93.0, 132.0]
+    (tr.pasta / "trechos" / "01.mp4").unlink()
+    tb.regerar(tr, 1, {"titulo": "X"}, cfg)  # baixa de novo em volta de 99..130
+    assert etapas["trecho"][-1] == (1, 99.0, 130.0)
+    assert json.loads((tr.pasta / "trechos" / "01.json").read_text()) == [97.0, 132.0]
+    momentos = json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8"))
+    assert momentos[0]["trecho"] == [97.0, 132.0]
+    assert etapas["margem"][-1] == pytest.approx(2.0)
+
+
+def test_escolha_nova_que_cai_no_meio_do_arquivamento_nao_perde_nada(cfg, etapas, monkeypatch):
+    tr, _ = _rodar(cfg)
+    cortes = tr.pasta / "cortes"
+    entregues = {a.name: a.read_bytes() for a in cortes.iterdir() if a.is_file()}
+    antigos = json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8"))
+    etapas["escolha"]["r"] = ([_momento(1, 700.0, "X")], [])
+    real = tb.os.replace
+    movidos = []
+
+    def replace(src, dst):
+        if Path(src).parent == cortes and Path(src).suffix == ".mp4":
+            if movidos:
+                raise OSError("queda")
+            movidos.append(src)
+        return real(src, dst)
+    monkeypatch.setattr(tb.os, "replace", replace)
+    tr2, _ = _rodar(cfg, quantos=1)
+    assert tr2.estado == "erro"
+    # o novo momentos.json já está gravado; o antigo foi junto com os cortes arquivados
+    novos = json.loads((tr2.pasta / "momentos.json").read_text(encoding="utf-8"))
+    assert [(e["n"], e["ini"]) for e in novos] == [(1, 700.0)]
+    copias = list(cortes.glob("anteriores-*/momentos.json"))
+    assert len(copias) == 1 and json.loads(copias[0].read_text(encoding="utf-8")) == antigos
+    assert not (tr2.pasta / "escolha.json").exists()  # a escolha só vale depois de arquivar tudo
+    monkeypatch.setattr(tb.os, "replace", real)
+    tr3, _ = _rodar(cfg, quantos=1)
+    assert tr3.estado == "pronto"
+    m, *_ = etapas["montar"][-1]
+    assert m.ini == 700.0  # o corte antigo 01-x.mp4 não foi tomado pelo novo
+    for nome, dado in entregues.items():
+        achados = list(cortes.glob("anteriores-*/" + nome))
+        assert len(achados) == 1 and achados[0].read_bytes() == dado, nome
+    assert (cortes / "01-x.mp4").exists()
+    # a segunda rodada terminou de mover para a MESMA pasta, que descreve os cortes que tem
+    pastas = [d for d in cortes.iterdir() if d.is_dir()]
+    assert len(pastas) == 1
+    assert json.loads((pastas[0] / "momentos.json").read_text(encoding="utf-8")) == antigos
+    assert sorted(a.name for a in pastas[0].iterdir()) == sorted(list(entregues) + ["momentos.json"])
+
+
+def test_escolha_nova_que_cai_antes_de_gravar_momentos_conclui_na_mesma_pasta(cfg, etapas, monkeypatch):
+    tr, _ = _rodar(cfg)
+    cortes = tr.pasta / "cortes"
+    entregues = sorted(a.name for a in cortes.iterdir() if a.is_file())
+    antigos = json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8"))
+    etapas["escolha"]["r"] = ([_momento(1, 700.0, "X")], [])
+    real = tb.os.replace
+
+    def replace(src, dst):
+        if Path(dst) == tr.pasta / "momentos.json":
+            raise OSError("queda")
+        return real(src, dst)
+    monkeypatch.setattr(tb.os, "replace", replace)
+    assert _rodar(cfg, quantos=1)[0].estado == "erro"
+    monkeypatch.setattr(tb.os, "replace", real)
+    assert _rodar(cfg, quantos=1)[0].estado == "pronto"
+    pastas = [d for d in cortes.iterdir() if d.is_dir()]
+    assert len(pastas) == 1
+    assert json.loads((pastas[0] / "momentos.json").read_text(encoding="utf-8")) == antigos
+    assert sorted(a.name for a in pastas[0].iterdir()) == sorted(entregues + ["momentos.json"])
+
+
+def test_entrada_entregue_sem_campo_erro(cfg, etapas):
+    tr, _ = _rodar(cfg)
+    caminho = tr.pasta / "momentos.json"
+    entradas = json.loads(caminho.read_text(encoding="utf-8"))
+    for e in entradas:
+        del e["erro"]
+    caminho.write_text(json.dumps(entradas), encoding="utf-8")
+    tr2, _ = _rodar(cfg)
+    assert tr2.estado == "pronto"
+
+
+def test_txt_de_corte_entregue_nao_e_reescrito(cfg, etapas, monkeypatch):
+    tr, _ = _rodar(cfg)
+    txt = tr.pasta / "cortes" / "01-x.txt"
+    txt.write_text("meu texto", encoding="utf-8")
+    antes = json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8"))
+    _rodar(cfg)
+    assert txt.read_text(encoding="utf-8") == "meu texto"
+
+    def falha(*a, **k):
+        raise OSError("disco cheio")
+    (tr.pasta / "cortes" / "02-otimo-demais.txt").unlink()
+    monkeypatch.setattr(tb, "_escrever_txt", falha)
+    tr3, _ = _rodar(cfg)
+    assert tr3.estado == "pronto"
+    assert json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8")) == antes
+
+
+def test_arquivar_nunca_sobrescreve_corte_ja_arquivado(cfg, etapas):
+    tr, _ = _rodar(cfg)
+    cortes = tr.pasta / "cortes"
+    pendente = cortes / "anteriores-20260101-000000"
+    pendente.mkdir()
+    (pendente / tb.MARCADOR_INCOMPLETO).write_text("", encoding="utf-8")
+    (pendente / "momentos.json").write_text("[]", encoding="utf-8")
+    (pendente / "01-x.mp4").write_bytes(b"arquivado")
+    atual = (cortes / "01-x.mp4").read_bytes()
+    etapas["escolha"]["r"] = ([_momento(1, 700.0, "X")], [])
+    assert _rodar(cfg, quantos=1)[0].estado == "pronto"
+    assert (pendente / "01-x.mp4").read_bytes() == b"arquivado"
+    assert (pendente / "01-x~2.mp4").read_bytes() == atual
+    assert not (pendente / tb.MARCADOR_INCOMPLETO).exists()
+
+
+def test_regerar_e_promover_recusam_com_arquivamento_pendente(cfg, etapas, monkeypatch):
+    tr, _ = _rodar(cfg)
+    cortes = tr.pasta / "cortes"
+    etapas["escolha"]["r"] = ([_momento(1, 700.0, "X")], [_momento(4, 900.0, "Quase")])
+    real = tb.os.replace
+    movidos = []
+
+    def replace(src, dst):
+        if Path(src).parent == cortes and Path(src).suffix == ".mp4":
+            if movidos:
+                raise OSError("queda")
+            movidos.append(src)
+        return real(src, dst)
+    monkeypatch.setattr(tb.os, "replace", replace)
+    assert _rodar(cfg, quantos=1)[0].estado == "erro"
+    monkeypatch.setattr(tb.os, "replace", real)
+    tr = tb.Trabalho.carregar(tr.pasta)
+    renders = len(etapas["montar"])
+    with pytest.raises(tb.ErroTrabalho, match="não terminou de ser processado; rode de novo antes de regerar"):
+        tb.regerar(tr, 1, {"titulo": "X"}, cfg)
+    with pytest.raises(tb.ErroTrabalho, match="não terminou de ser processado"):
+        tb.promover(tr, 0, cfg)
+    assert len(etapas["montar"]) == renders
+
+
+def test_regerar_e_promover_recusam_sem_escolha(cfg, etapas):
+    tr, _ = _rodar(cfg)
+    (tr.pasta / "escolha.json").unlink()
+    with pytest.raises(tb.ErroTrabalho, match="rode de novo antes de regerar"):
+        tb.regerar(tr, 1, {"titulo": "X"}, cfg)
+    with pytest.raises(tb.ErroTrabalho, match="rode de novo"):
+        tb.promover(tr, 0, cfg)
+    assert issubclass(tb.ErroTrabalho, ValueError)  # a página responde 400 com a mensagem
