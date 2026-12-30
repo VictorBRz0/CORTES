@@ -587,3 +587,54 @@ def test_txt_de_corte_entregue_nao_e_reescrito(cfg, etapas, monkeypatch):
     tr3, _ = _rodar(cfg)
     assert tr3.estado == "pronto"
     assert json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8")) == antes
+
+
+def test_arquivar_nunca_sobrescreve_corte_ja_arquivado(cfg, etapas):
+    tr, _ = _rodar(cfg)
+    cortes = tr.pasta / "cortes"
+    pendente = cortes / "anteriores-20260101-000000"
+    pendente.mkdir()
+    (pendente / tb.MARCADOR_INCOMPLETO).write_text("", encoding="utf-8")
+    (pendente / "momentos.json").write_text("[]", encoding="utf-8")
+    (pendente / "01-x.mp4").write_bytes(b"arquivado")
+    atual = (cortes / "01-x.mp4").read_bytes()
+    etapas["escolha"]["r"] = ([_momento(1, 700.0, "X")], [])
+    assert _rodar(cfg, quantos=1)[0].estado == "pronto"
+    assert (pendente / "01-x.mp4").read_bytes() == b"arquivado"
+    assert (pendente / "01-x~2.mp4").read_bytes() == atual
+    assert not (pendente / tb.MARCADOR_INCOMPLETO).exists()
+
+
+def test_regerar_e_promover_recusam_com_arquivamento_pendente(cfg, etapas, monkeypatch):
+    tr, _ = _rodar(cfg)
+    cortes = tr.pasta / "cortes"
+    etapas["escolha"]["r"] = ([_momento(1, 700.0, "X")], [_momento(4, 900.0, "Quase")])
+    real = tb.os.replace
+    movidos = []
+
+    def replace(src, dst):
+        if Path(src).parent == cortes and Path(src).suffix == ".mp4":
+            if movidos:
+                raise OSError("queda")
+            movidos.append(src)
+        return real(src, dst)
+    monkeypatch.setattr(tb.os, "replace", replace)
+    assert _rodar(cfg, quantos=1)[0].estado == "erro"
+    monkeypatch.setattr(tb.os, "replace", real)
+    tr = tb.Trabalho.carregar(tr.pasta)
+    renders = len(etapas["montar"])
+    with pytest.raises(tb.ErroTrabalho, match="não terminou de ser processado; rode de novo antes de regerar"):
+        tb.regerar(tr, 1, {"titulo": "X"}, cfg)
+    with pytest.raises(tb.ErroTrabalho, match="não terminou de ser processado"):
+        tb.promover(tr, 0, cfg)
+    assert len(etapas["montar"]) == renders
+
+
+def test_regerar_e_promover_recusam_sem_escolha(cfg, etapas):
+    tr, _ = _rodar(cfg)
+    (tr.pasta / "escolha.json").unlink()
+    with pytest.raises(tb.ErroTrabalho, match="rode de novo antes de regerar"):
+        tb.regerar(tr, 1, {"titulo": "X"}, cfg)
+    with pytest.raises(tb.ErroTrabalho, match="rode de novo"):
+        tb.promover(tr, 0, cfg)
+    assert issubclass(tb.ErroTrabalho, ValueError)  # a página responde 400 com a mensagem

@@ -48,7 +48,13 @@ Estado = Literal["fila", "baixando", "transcrevendo", "escolhendo", "cortando", 
 PASTA_NOVOS = "_novos"
 # Fatias do progresso total (somam 1).
 PESOS = {"baixando": 0.1, "transcrevendo": 0.4, "escolhendo": 0.2, "cortando": 0.3}
-ERROS_CONHECIDOS = (ErroDownload, ErroConfig, ErroTranscricao, ErroEscolha, ErroTraducao, RuntimeError)
+
+
+class ErroTrabalho(ValueError):
+    """Pedido recusado pelo estado do trabalho, com mensagem em português (a página responde 400)."""
+
+
+ERROS_CONHECIDOS = (ErroTrabalho, ErroDownload, ErroConfig, ErroTranscricao, ErroEscolha, ErroTraducao, RuntimeError)
 MUDANCAS = {"gancho", "titulo", "post", "ini_delta", "fim_delta", "layout", "camera"}
 LAYOUTS = ("auto", "camera", "cheia", "centro")
 DUR_MIN, DUR_MAX = 15.0, 60.0
@@ -381,11 +387,29 @@ def _arquivar_escolha_anterior(pasta: Path, novas: list[dict]) -> None:
             _escrever_json(destino / "momentos.json", momentos_antigos)
     _escrever_json(pasta / "momentos.json", novas)
     for a in antigos:
-        os.replace(a, destino / a.name)
+        os.replace(a, _livre(destino / a.name))
     if destino is not None:
         (destino / MARCADOR_INCOMPLETO).unlink(missing_ok=True)
     for cache in ("trechos", "legendas"):
         shutil.rmtree(pasta / cache, ignore_errors=True)
+
+
+def _livre(caminho: Path) -> Path:
+    """`caminho`, ou o primeiro nome-~k.ext que ainda não existe (mover para o arquivo nunca sobrescreve)."""
+    k = 2
+    livre = caminho
+    while livre.exists():
+        livre = caminho.with_name("%s~%d%s" % (caminho.stem, k, caminho.suffix))
+        k += 1
+    return livre
+
+
+def _conferir_concluido(pasta: Path) -> None:
+    """Regerar/promover só depois de uma escolha concluída: com o arquivamento pela metade (queda no meio),
+    _proxima_versao poderia dar um nome que ainda vai ser arquivado, e o momentos.json não descreve cortes/."""
+    pendente = any((d / MARCADOR_INCOMPLETO).is_file() for d in (pasta / "cortes").glob("anteriores-*"))
+    if pendente or not (pasta / "escolha.json").is_file():
+        raise ErroTrabalho("Este vídeo não terminou de ser processado; rode de novo antes de regerar.")
 
 
 def _cortar_todos(tr: Trabalho, cfg: Config, pasta: Path, t: Transcricao, info: dict, audio: Path,
@@ -450,6 +474,7 @@ def regerar(tr: Trabalho, n: int, mudancas: dict, cfg: Config) -> Path:
     if tr.pasta is None:
         raise ValueError("Esse trabalho ainda não tem pasta.")
     pasta = Path(tr.pasta)
+    _conferir_concluido(pasta)
     desconhecidas = set(mudancas) - MUDANCAS
     if desconhecidas:
         raise ValueError("Mudança não reconhecida: %s." % ", ".join(sorted(desconhecidas)))
@@ -536,6 +561,7 @@ def promover(tr: Trabalho, k: int, cfg: Config) -> Path:
     if tr.pasta is None:
         raise ValueError("Esse trabalho ainda não tem pasta.")
     pasta = Path(tr.pasta)
+    _conferir_concluido(pasta)
     try:
         quase = _ler_json(pasta / "quase.json")
     except (OSError, ValueError):
