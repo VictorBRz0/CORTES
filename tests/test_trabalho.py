@@ -532,3 +532,58 @@ def test_escolha_nova_que_cai_no_meio_do_arquivamento_nao_perde_nada(cfg, etapas
         achados = list(cortes.glob("anteriores-*/" + nome))
         assert len(achados) == 1 and achados[0].read_bytes() == dado, nome
     assert (cortes / "01-x.mp4").exists()
+    # a segunda rodada terminou de mover para a MESMA pasta, que descreve os cortes que tem
+    pastas = [d for d in cortes.iterdir() if d.is_dir()]
+    assert len(pastas) == 1
+    assert json.loads((pastas[0] / "momentos.json").read_text(encoding="utf-8")) == antigos
+    assert sorted(a.name for a in pastas[0].iterdir()) == sorted(list(entregues) + ["momentos.json"])
+
+
+def test_escolha_nova_que_cai_antes_de_gravar_momentos_conclui_na_mesma_pasta(cfg, etapas, monkeypatch):
+    tr, _ = _rodar(cfg)
+    cortes = tr.pasta / "cortes"
+    entregues = sorted(a.name for a in cortes.iterdir() if a.is_file())
+    antigos = json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8"))
+    etapas["escolha"]["r"] = ([_momento(1, 700.0, "X")], [])
+    real = tb.os.replace
+
+    def replace(src, dst):
+        if Path(dst) == tr.pasta / "momentos.json":
+            raise OSError("queda")
+        return real(src, dst)
+    monkeypatch.setattr(tb.os, "replace", replace)
+    assert _rodar(cfg, quantos=1)[0].estado == "erro"
+    monkeypatch.setattr(tb.os, "replace", real)
+    assert _rodar(cfg, quantos=1)[0].estado == "pronto"
+    pastas = [d for d in cortes.iterdir() if d.is_dir()]
+    assert len(pastas) == 1
+    assert json.loads((pastas[0] / "momentos.json").read_text(encoding="utf-8")) == antigos
+    assert sorted(a.name for a in pastas[0].iterdir()) == sorted(entregues + ["momentos.json"])
+
+
+def test_entrada_entregue_sem_campo_erro(cfg, etapas):
+    tr, _ = _rodar(cfg)
+    caminho = tr.pasta / "momentos.json"
+    entradas = json.loads(caminho.read_text(encoding="utf-8"))
+    for e in entradas:
+        del e["erro"]
+    caminho.write_text(json.dumps(entradas), encoding="utf-8")
+    tr2, _ = _rodar(cfg)
+    assert tr2.estado == "pronto"
+
+
+def test_txt_de_corte_entregue_nao_e_reescrito(cfg, etapas, monkeypatch):
+    tr, _ = _rodar(cfg)
+    txt = tr.pasta / "cortes" / "01-x.txt"
+    txt.write_text("meu texto", encoding="utf-8")
+    antes = json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8"))
+    _rodar(cfg)
+    assert txt.read_text(encoding="utf-8") == "meu texto"
+
+    def falha(*a, **k):
+        raise OSError("disco cheio")
+    (tr.pasta / "cortes" / "02-otimo-demais.txt").unlink()
+    monkeypatch.setattr(tb, "_escrever_txt", falha)
+    tr3, _ = _rodar(cfg)
+    assert tr3.estado == "pronto"
+    assert json.loads((tr.pasta / "momentos.json").read_text(encoding="utf-8")) == antes

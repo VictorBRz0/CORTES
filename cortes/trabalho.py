@@ -52,6 +52,7 @@ ERROS_CONHECIDOS = (ErroDownload, ErroConfig, ErroTranscricao, ErroEscolha, Erro
 MUDANCAS = {"gancho", "titulo", "post", "ini_delta", "fim_delta", "layout", "camera"}
 LAYOUTS = ("auto", "camera", "cheia", "centro")
 DUR_MIN, DUR_MAX = 15.0, 60.0
+MARCADOR_INCOMPLETO = ".incompleto"  # numa pasta anteriores-*: o arquivamento caiu no meio
 
 
 @dataclass
@@ -305,7 +306,7 @@ def _etapas(tr: Trabalho, cfg: Config, marcar) -> None:
     marcar("cortando", 0.0, "Montando os cortes…")
     garantir_recursos()
     entradas = _cortar_todos(tr, cfg, pasta, t, info, audio, mantidos, anteriores, marcar)
-    falhas = [e for e in entradas if e["erro"]]
+    falhas = [e for e in entradas if e.get("erro")]
     if len(falhas) == len(entradas):
         marcar("erro", mensagem=falhas[0]["erro"])
     elif falhas:
@@ -351,20 +352,27 @@ def _arquivar_escolha_anterior(pasta: Path, novas: list[dict]) -> None:
     """Escolha nova: os números NN passam a ser outros momentos. Os cortes entregues vão para
     cortes/anteriores-<data>/ (nada é apagado nem sobrescrito); trechos e legendas, que são só cache, saem.
 
-    Ordem pensada para uma queda em qualquer ponto não perder nada: (1) a pasta do arquivo recebe uma cópia do
-    momentos.json antigo; (2) o momentos.json novo é gravado (atômico); (3) os cortes são movidos; (4) o cache sai.
-    Enquanto escolha.json não existe (só é gravado depois disto), rodar de novo refaz a escolha e arquiva o que
-    tiver sobrado em cortes/ — um corte antigo nunca é tomado como entregue para o momento novo."""
+    Ordem pensada para uma queda em qualquer ponto não perder nada: (0) a pasta do arquivo ganha o marcador
+    .incompleto; (1) recebe uma cópia do momentos.json antigo; (2) o momentos.json novo é gravado (atômico);
+    (3) os cortes são movidos; (4) o marcador sai; (5) o cache sai. Enquanto escolha.json não existe (só é gravado
+    depois disto), rodar de novo refaz a escolha; se achar uma pasta com o marcador, termina de mover para ELA
+    (sem copiar de novo o momentos.json, que já não descreveria esses cortes). Um corte antigo nunca é tomado como
+    entregue para o momento novo."""
     cortes = pasta / "cortes"
     antigos = [a for a in cortes.iterdir() if a.is_file()] if cortes.is_dir() else []
-    destino = None
-    if antigos:
+    pendentes = sorted(d for d in cortes.glob("anteriores-*") if (d / MARCADOR_INCOMPLETO).is_file()) \
+        if cortes.is_dir() else []
+    destino = pendentes[0] if pendentes else None
+    if destino is None and antigos:
         destino = cortes / ("anteriores-" + time.strftime("%Y%m%d-%H%M%S"))
         k = 2
         while destino.exists():
             destino = destino.with_name(destino.name.split("~")[0] + "~%d" % k)
             k += 1
         destino.mkdir(parents=True)
+        (destino / MARCADOR_INCOMPLETO).write_text("", encoding="utf-8")
+    if destino is not None and not (destino / "momentos.json").exists():
+        # só cai aqui antes do passo 2: o momentos.json principal ainda é o que descreve os cortes antigos
         try:
             momentos_antigos = _ler_json(pasta / "momentos.json")
         except (OSError, ValueError):
@@ -374,6 +382,8 @@ def _arquivar_escolha_anterior(pasta: Path, novas: list[dict]) -> None:
     _escrever_json(pasta / "momentos.json", novas)
     for a in antigos:
         os.replace(a, destino / a.name)
+    if destino is not None:
+        (destino / MARCADOR_INCOMPLETO).unlink(missing_ok=True)
     for cache in ("trechos", "legendas"):
         shutil.rmtree(pasta / cache, ignore_errors=True)
 
@@ -409,14 +419,20 @@ def _cortar_todos(tr: Trabalho, cfg: Config, pasta: Path, t: Transcricao, info: 
         if anterior and (pasta / anterior).exists():  # a versão mais nova, de um regerar
             pronto = pasta / anterior
             base = pronto.stem
+        if pronto.exists():  # R4: um corte já entregue nunca é renderizado de novo, nem o .txt reescrito
+            if not (cortes / (base + ".txt")).exists():
+                try:
+                    _escrever_txt(_momento_de(entrada), base, cortes, info)
+                except Exception as e:  # noqa: BLE001 — o corte continua entregue; só falta o texto
+                    log.warning("Não consegui escrever o texto do corte %d: %s", m.n, _mensagem_de(e))
+            entrada["arquivo"] = pronto.relative_to(pasta).as_posix()
+            gravar()
+            continue
         try:
-            if pronto.exists():  # R4: um corte já entregue nunca é renderizado de novo
-                _escrever_txt(_momento_de(entrada), base, cortes, info)
-            else:
-                blocos = blocos_do_corte(m, t, tr.lingua_saida, cfg, estilo.palavras_por_bloco)
-                _salvar_blocos(pasta / "legendas" / ("%02d.json" % m.n), blocos,
-                               estilo.palavras_por_bloco, tr.lingua_saida)
-                pronto, entrada["trecho"] = _renderizar(m, base, pasta, info, audio, blocos, tr.cookies)
+            blocos = blocos_do_corte(m, t, tr.lingua_saida, cfg, estilo.palavras_por_bloco)
+            _salvar_blocos(pasta / "legendas" / ("%02d.json" % m.n), blocos,
+                           estilo.palavras_por_bloco, tr.lingua_saida)
+            pronto, entrada["trecho"] = _renderizar(m, base, pasta, info, audio, blocos, tr.cookies)
             entrada["arquivo"] = pronto.relative_to(pasta).as_posix()
         except Exception as e:  # noqa: BLE001 — um corte que falha não derruba os outros
             entrada["erro"] = _mensagem_de(e)
