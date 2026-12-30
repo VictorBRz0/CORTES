@@ -77,3 +77,21 @@ def test_instalar_nao_usa_homebrew_e_fixa_opencv_para_macos_12():
 def test_abrir_poe_os_programas_baixados_no_path():
     texto = (RAIZ / "Abrir Cortes Virais.command").read_text(encoding="utf-8")
     assert 'export PATH="$CASA/bin:' in texto
+
+
+def test_instalar_download_que_falha_para_com_mensagem_amigavel(tmp_path):
+    """Sem internet no macOS 12: o instalador para no primeiro download e explica, sem seguir adiante."""
+    falsos = _falsos(tmp_path, "12.7.6")
+    _executavel(falsos / "sleep", "exit 0")  # não espera entre as tentativas
+    r = _rodar_instalador(tmp_path, falsos, "\n")
+    assert "Não consegui baixar" in r.stdout and "parou por causa de um erro" in r.stdout
+    assert r.stdout.count("CURL-CHAMADO") == 3  # três tentativas e desiste
+    assert "Tudo pronto" not in r.stdout
+
+
+def test_instalar_fixa_versoes_conferidas_para_macos_12():
+    texto = (RAIZ / "instalar.command").read_text(encoding="utf-8")
+    assert 'VERSAO_UV="0.14.0"' in texto and 'VERSAO_DENO="v2.9.10"' in texto
+    assert "releases/latest" not in texto
+    assert '"$BIN/ffprobe" -version' in texto
+    assert "--reinstall-package cortes-virais" in texto

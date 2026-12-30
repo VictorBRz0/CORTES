@@ -4,13 +4,16 @@
 cd "$(dirname "$0")" || exit 1
 PASTA_REPO="$(pwd)"
 set -e
-trap 'echo; echo "============================================================"; echo "A instalação parou por causa de um erro (veja as últimas linhas acima)."; echo "Você pode dar duplo clique em instalar.command de novo: ele continua de onde parou."; echo "Se o erro se repetir, mande uma foto desta janela para quem te ajuda."; echo "============================================================"; read -r -p "Aperte Enter para fechar." _' ERR
+trap 'rm -rf "${TEMP:-/nonexistent}"; echo; echo "============================================================"; echo "A instalação parou por causa de um erro (veja as últimas linhas acima)."; echo "Você pode dar duplo clique em instalar.command de novo: ele continua de onde parou."; echo "Se o erro se repetir, mande uma foto desta janela para quem te ajuda."; echo "============================================================"; read -r -p "Aperte Enter para fechar." _' ERR
 
 CASA="$HOME/.cortes-virais"
 BIN="$CASA/bin"
 VENV="$CASA/venv"
 CONFIG="$CASA/config.toml"
 mkdir -p "$BIN"
+# Versões fixas, conferidas para rodar no macOS 12 (Intel): uv precisa do 10.12+, deno do 12.0+
+VERSAO_UV="0.14.0"
+VERSAO_DENO="v2.9.10"
 
 echo "=== Instalando o Cortes Virais ==="
 echo
@@ -52,7 +55,7 @@ if [ -x "$BIN/uv" ] && "$BIN/uv" --version >/dev/null 2>&1; then
   echo "[1/6] O instalador de Python (uv) já está aqui."
 else
   echo "[1/6] Baixando o instalador de Python (uv)…"
-  baixar "https://github.com/astral-sh/uv/releases/latest/download/uv-$ARQ-apple-darwin.tar.gz" "$TEMP/uv.tar.gz"
+  baixar "https://github.com/astral-sh/uv/releases/download/$VERSAO_UV/uv-$ARQ-apple-darwin.tar.gz" "$TEMP/uv.tar.gz"
   tar -xzf "$TEMP/uv.tar.gz" -C "$TEMP"
   cp "$TEMP/uv-$ARQ-apple-darwin/uv" "$BIN/uv"
   chmod +x "$BIN/uv"
@@ -60,17 +63,24 @@ else
 fi
 
 # 2. ffmpeg e ffprobe (montam e conferem os vídeos)
-if [ -x "$BIN/ffmpeg" ] && [ -x "$BIN/ffprobe" ] && "$BIN/ffmpeg" -version >/dev/null 2>&1; then
+if [ -x "$BIN/ffmpeg" ] && [ -x "$BIN/ffprobe" ] && "$BIN/ffmpeg" -version >/dev/null 2>&1 \
+   && "$BIN/ffprobe" -version >/dev/null 2>&1; then
   echo "[2/6] O ffmpeg já está aqui."
 else
   echo "[2/6] Baixando o ffmpeg (programa que monta os vídeos)…"
+  if [ "$ARQ" = "aarch64" ] && ! /usr/bin/arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+    echo "      Este Mac é Apple Silicon e o ffmpeg pronto é feito para Intel: ele precisa do Rosetta."
+    echo "      Vou instalar o Rosetta (a Apple pode pedir a senha do Mac; ao digitar, nada aparece na tela)."
+    /usr/sbin/softwareupdate --install-rosetta --agree-to-license
+  fi
   for PROG in ffmpeg ffprobe; do
     baixar "https://evermeet.cx/ffmpeg/getrelease/$PROG/zip" "$TEMP/$PROG.zip"
     unzip -o -q "$TEMP/$PROG.zip" -d "$TEMP"
     cp "$TEMP/$PROG" "$BIN/$PROG"
     chmod +x "$BIN/$PROG"
   done
-  "$BIN/ffmpeg" -version >/dev/null || { echo "O ffmpeg baixado não abriu neste Mac."; false; }
+  "$BIN/ffmpeg" -version >/dev/null && "$BIN/ffprobe" -version >/dev/null \
+    || { echo "O ffmpeg baixado não abriu neste Mac."; false; }
 fi
 
 # 3. deno (o YouTube exige um motor de JavaScript para liberar o download)
@@ -78,7 +88,7 @@ if [ -x "$BIN/deno" ] && "$BIN/deno" --version >/dev/null 2>&1; then
   echo "[3/6] O deno já está aqui."
 else
   echo "[3/6] Baixando o deno (necessário para baixar do YouTube)…"
-  baixar "https://github.com/denoland/deno/releases/latest/download/deno-$ARQ-apple-darwin.zip" "$TEMP/deno.zip"
+  baixar "https://github.com/denoland/deno/releases/download/$VERSAO_DENO/deno-$ARQ-apple-darwin.zip" "$TEMP/deno.zip"
   unzip -o -q "$TEMP/deno.zip" -d "$TEMP"
   cp "$TEMP/deno" "$BIN/deno"
   chmod +x "$BIN/deno"
@@ -89,12 +99,13 @@ rm -rf "$TEMP"
 # 4. Python 3.12 e o programa
 echo "[4/6] Preparando o programa (pode levar alguns minutos na primeira vez)…"
 export UV_PYTHON_INSTALL_DIR="$CASA/python"
-if ! { [ -x "$VENV/bin/python" ] && "$VENV/bin/python" -c "import sys; assert sys.version_info[:2] == (3, 12)" >/dev/null 2>&1; }; then
+# Refaz o ambiente se ele não roda, não é Python 3.12 ou veio do instalador antigo (Python do Homebrew)
+if ! { [ -x "$VENV/bin/python" ] && "$VENV/bin/python" -c "import sys; assert sys.version_info[:2] == (3, 12); assert sys.base_prefix.startswith('$CASA/python')" >/dev/null 2>&1; }; then
   rm -rf "$VENV"
   "$BIN/uv" python install 3.12
   "$BIN/uv" venv --python 3.12 "$VENV"
 fi
-"$BIN/uv" pip install --python "$VENV/bin/python" --quiet --upgrade "$PASTA_REPO"
+"$BIN/uv" pip install --python "$VENV/bin/python" --quiet --upgrade --reinstall-package cortes-virais "$PASTA_REPO"
 
 # 5. Fonte e modelo de rosto
 echo "[5/6] Baixando a fonte dos títulos e o modelo que acha o rosto do streamer…"
