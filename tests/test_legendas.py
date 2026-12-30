@@ -269,3 +269,63 @@ def test_lingua_desconhecida_nao_traduz():
         bl = lg.blocos_do_corte(_momento(), t, "pt", _cfg(), cliente=f)
         assert [b.texto for b in bl] == ["oi gente"] and f.chamadas == []
     assert lg.traduz("en", "pt") and not lg.traduz("", "pt") and not lg.traduz("pt-BR", "pt")
+
+
+def test_proporcional_comeca_na_primeira_palavra():
+    """Sem casamento, a divisão proporcional vai da primeira à última palavra, não do silêncio do segmento."""
+    pal = [Palavra("I", 11.0, 11.3), Palavra("can't", 11.3, 11.7), Palavra("believe", 11.7, 12.5)]
+    seg = Segmento("I can't believe", 10.0, 13.5, pal)
+    bl = lg.alinhar_pedacos(seg, [("abc", "nada a ver"), ("abcdefghi", "outra coisa")], 10.0, 30.0)
+    assert bl[0].ini == pytest.approx(1.0)
+    assert bl[0].palavras[0].ini == pytest.approx(1.0)
+    assert bl[-1].palavras[-1].ini < 2.5 and bl[-1].fim == pytest.approx(2.5 + lg.SOBRA_FINAL)
+    _crescentes(bl, 30.0)
+
+
+def _seg_hello():
+    pal = [Palavra("Uh", 10.0, 10.5), Palavra("hello", 10.5, 11.0), Palavra("there", 11.0, 12.0),
+           Palavra("world", 12.0, 12.5)]
+    return Segmento("Uh hello there world", 10.0, 12.5, pal)
+
+
+def test_pedaco_vazio_no_meio_da_tempo_ao_anterior():
+    bl = lg.alinhar_pedacos(_seg_hello(), [("Olá", "Uh hello"), (",", "there"), ("mundo", "world")], 10.0, 30.0)
+    assert [b.texto for b in bl] == ["Olá", "mundo"]
+    assert bl[0].ini == pytest.approx(0.0) and bl[0].fim == pytest.approx(2.0)  # fica na tela durante "there"
+    assert bl[1].ini == pytest.approx(2.0)
+    _crescentes(bl, 30.0)
+
+
+def test_pedaco_vazio_no_comeco_da_tempo_ao_seguinte():
+    bl = lg.alinhar_pedacos(_seg_hello(), [('"..."', "Uh"), ("Olá", "hello there"), ("mundo", "world")],
+                            10.0, 30.0)
+    assert [b.texto for b in bl] == ["Olá", "mundo"]
+    assert bl[0].ini == pytest.approx(0.0) and bl[1].ini == pytest.approx(2.0)  # "Olá" já aparece no "Uh"
+    _crescentes(bl, 30.0)
+
+
+def test_pedaco_vazio_no_fim_da_tempo_ao_anterior():
+    bl = lg.alinhar_pedacos(_seg_hello(), [("Olá", "Uh hello"), ("mundo", "there"), ("“”", "world")],
+                            10.0, 30.0)
+    assert [b.texto for b in bl] == ["Olá", "mundo"]
+    assert bl[1].ini == pytest.approx(1.0) and bl[1].fim == pytest.approx(2.5 + lg.SOBRA_FINAL)  # cobre "world"
+    _crescentes(bl, 30.0)
+
+
+def test_segmento_so_com_pedacos_vazios_tenta_de_novo():
+    vazio = _resp([[(",", "Hello there my friend")], [("Isso é loucura", "This is wild")]])
+    bom = _resp([[("Olá", "Hello there my friend")], [("Isso é loucura", "This is wild")]])
+    f = Falso([vazio, bom])
+    bl = lg.blocos_do_corte(_momento(), _t_en(), "pt", _cfg(), cliente=f)
+    assert [b.texto for b in bl] == ["Olá", "Isso é loucura"] and len(f.chamadas) == 2
+    f = Falso([vazio, _resp([[('"..."', "Hello"), ("", "there")], [("Isso", "This is wild")]])])
+    with pytest.raises(lg.ErroTraducao):
+        lg.blocos_do_corte(_momento(), _t_en(), "pt", _cfg(), cliente=f)
+    assert len(f.chamadas) == 2
+
+
+def test_palavras_sem_duracao_usam_o_segmento():
+    seg = Segmento("Wow", 10.0, 11.0, [Palavra("Wow", 10.5, 10.5)])
+    bl = lg.alinhar_pedacos(seg, [("Caramba", "nada")], 10.0, 30.0)
+    assert len(bl) == 1 and bl[0].ini == pytest.approx(0.0)
+    _crescentes(bl, 30.0)
