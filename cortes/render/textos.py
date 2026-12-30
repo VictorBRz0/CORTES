@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass, fields, replace
 from functools import lru_cache
@@ -20,6 +21,9 @@ LARGURA_MAX = X_MAX - X_MIN
 TOPO_GANCHO = int(0.08 * A)
 TAMANHO_TITULO, TAMANHO_GANCHO = 62, 88
 BRANCO, PRETO, TEXTO_TITULO = (255, 255, 255), (0, 0, 0), (17, 17, 17)
+
+log = logging.getLogger(__name__)
+_avisou_emoji = False  # o aviso da fonte de emoji sai uma vez por processo
 
 FONTE_EMOJI = Path("/System/Library/Fonts/Apple Color Emoji.ttc")
 TAMANHO_EMOJI = 160  # o único tamanho que a fonte de emoji da Apple desenha
@@ -115,9 +119,12 @@ def fonte(tamanho: int):
 # ---------- emoji ----------
 
 def texto_visivel(texto: str) -> str:
-    """O texto como vai ser desenhado: sem a fonte de emoji, os emojis saem (em vez de virar quadradinho)."""
+    """O texto como vai ser desenhado: emoji que não dá para desenhar (sem a fonte, ou com ela quebrada) sai,
+    em vez de virar quadradinho ou deixar um espaço duplo."""
     if not FONTE_EMOJI.exists():
         texto = _EMOJI.sub(" ", texto)
+    else:
+        texto = _EMOJI.sub(lambda m: m[0] if _largura(m[0], None, TAMANHO_TITULO) > 0 else " ", texto)
     return " ".join(texto.split())
 
 
@@ -125,7 +132,10 @@ def _pedacos(texto: str):
     return [(p, bool(_EMOJI.fullmatch(p))) for p in _EMOJI.split(texto) if p]
 
 
+@lru_cache(maxsize=256)
 def _emoji(pedaco: str, tam: int):
+    """O pedaço de emoji na altura `tam` (imagem guardada em cache: não alterar), ou None se não der para desenhar."""
+    global _avisou_emoji
     try:
         ef = ImageFont.truetype(str(FONTE_EMOJI), TAMANHO_EMOJI)
         w = max(1, int(ef.getlength(pedaco)))
@@ -133,7 +143,10 @@ def _emoji(pedaco: str, tam: int):
         ImageDraw.Draw(img).text((0, 0), pedaco, font=ef, embedded_color=True)
         k = tam / TAMANHO_EMOJI
         return img.resize((max(1, int(w * k)), max(1, int(img.height * k))), Image.LANCZOS)
-    except Exception:
+    except Exception as e:
+        if not _avisou_emoji:
+            _avisou_emoji = True
+            log.warning("Não consegui desenhar emoji com a fonte %s; o texto vai sair sem eles. Motivo: %s", FONTE_EMOJI, e)
         return None
 
 
@@ -183,7 +196,12 @@ def _quebrar(texto, f, tam, largura):
 def imagem_da_legenda(bloco: Bloco, ativo: int | None, estilo: Estilo) -> np.ndarray:
     """Legenda RGBA. Com palavras: uma linha e a palavra `ativo` em destaque. Sem: a frase (até 2 linhas), toda branca."""
     if bloco.palavras:
-        linhas = [[_maiusculas(texto_visivel(p.texto), estilo) for p in bloco.palavras]]
+        # palavra que não desenha nada (só emoji, sem fonte de emoji) sai, para não deixar um vão na linha
+        tam = estilo.tamanho_legenda
+        visiveis = [(i, w) for i, w in enumerate(_maiusculas(texto_visivel(p.texto), estilo) for p in bloco.palavras)
+                    if _largura(w, fonte(tam), tam) > 0]
+        linhas = [[w for _, w in visiveis] or [""]]
+        ativo = next((k for k, (i, _) in enumerate(visiveis) if i == ativo), None)
     else:
         linhas = [_maiusculas(texto_visivel(x), estilo).split() for x in bloco.texto.split("\n")]
         linhas, ativo = [x for x in linhas if x] or [[""]], None
