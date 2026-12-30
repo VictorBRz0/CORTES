@@ -1,22 +1,31 @@
 # Configuração do Cortes Virais
 # Cole suas chaves entre as aspas, salve (Cmd+S) e feche este arquivo.
-# Linhas que começam com # são só comentários.
+# Linhas que começam com # são só comentários: o programa não lê.
+# Para usar um campo opcional, apague o # do começo da linha dele.
 
-# Chave do Groq (transcrição do áudio). Pegue em console.groq.com/keys
+# Chave do Groq: serve para transcrever o áudio (passar a fala para texto).
+# Pegue em console.groq.com/keys
+# Obrigatória, a não ser que você troque o transcritor para "openai" (veja abaixo).
 groq_key = "COLE_AQUI_A_CHAVE_DO_GROQ"
 
-# Chave da Anthropic (Claude escolhe os momentos e escreve os posts).
+# Chave da Anthropic: o Claude escolhe os momentos, escreve os posts e traduz legendas.
 # Pegue em console.anthropic.com (Settings → API Keys)
+# Sempre obrigatória.
 anthropic_key = "COLE_AQUI_A_CHAVE_DA_ANTHROPIC"
 
 # --- Opcional: só mexa se souber o que está fazendo ---
 
-# Modelo do Claude.
+# Qual modelo do Claude usar. Padrão: "claude-sonnet-5-5".
 # modelo = "claude-sonnet-5-5"
 
-# Quem transcreve: "groq" (padrão, mais barato) ou "openai" (precisa de openai_key).
+# Quem transcreve o áudio: "groq" (padrão, mais barato) ou "openai".
+# Só esses dois valores são aceitos.
 # transcritor = "groq"
+
+# Chave da OpenAI: só é usada (e obrigatória) com transcritor = "openai".
+# Nesse caso, deixe groq_key assim: groq_key = ""
 # openai_key = ""
 
-# Pasta onde os cortes são salvos (padrão: CortesVirais, dentro da sua pasta pessoal).
+# Pasta onde os cortes são salvos. O ~ quer dizer a sua pasta pessoal.
+# Padrão: a pasta CortesVirais dentro da sua pasta pessoal.
 # pasta_saida = "~/CortesVirais"
