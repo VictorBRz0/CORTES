@@ -56,18 +56,36 @@ def _ytdlp(args: list[str], cookies: str | None, timeout: float) -> subprocess.C
     return _rodar(pre + list(args), timeout=timeout)
 
 
+def _linha_de_erro(linha: str) -> bool:
+    """Linha ERROR do yt-dlp (o "Error opening input" do ffmpeg não conta)."""
+    return linha.lower().startswith("error:")
+
+
 def _resumo_stderr(erro: str) -> str:
-    """Avisos e erros, sem o progresso. Sem linha ERROR, a causa não tem prefixo (traceback do Python,
-    saída do ffmpeg): junta aos avisos o final do resto do stderr.
+    """Até 800 caracteres: avisos, final do resto do stderr e linhas ERROR.
+
+    O resto (sem o progresso "[youtube] ...") vai sempre, porque a causa pode não ter prefixo
+    (traceback do Python, saída do ffmpeg). Os avisos entram só em linhas inteiras, dos mais novos.
     """
-    linhas = erro.splitlines()
-    avisos = [l for l in linhas if l.startswith("WARNING")]
-    if any(l.startswith("ERROR") for l in linhas):
-        return "\n".join(l for l in linhas if l.startswith(("WARNING", "ERROR")))[-800:]
-    final = "\n".join(l for l in linhas if not l.startswith("WARNING"))[-500:]
-    if not avisos or not final:
-        return erro[-800:]
-    return "\n".join(avisos)[-(799 - len(final)):] + "\n" + final
+    avisos, erros, resto = [], [], []
+    for linha in erro.splitlines():
+        if linha.startswith("WARNING"):
+            avisos.append(linha)
+        elif _linha_de_erro(linha):
+            erros.append(linha)
+        elif not re.match(r"\[[\w:+-]+\] ", linha):  # o ffmpeg usa "[https @ 0x...]", que fica
+            resto.append(linha)
+    fim_erros = "\n".join(erros)[-500:]
+    fim_resto = "\n".join(resto)[-min(400, 799 - len(fim_erros)):]
+    partes = [p for p in (fim_resto, fim_erros) if p]
+    sobra = 800 - sum(len(p) + 1 for p in partes)
+    cabem: list[str] = []
+    for linha in reversed(avisos):
+        if len(linha) > sobra:
+            break
+        cabem.insert(0, linha)
+        sobra -= len(linha) + 1
+    return "\n".join(cabem + partes) or erro[-800:]
 
 
 def _erro_de(r: subprocess.CompletedProcess, o_que: str) -> ErroDownload:
@@ -77,7 +95,7 @@ def _erro_de(r: subprocess.CompletedProcess, o_que: str) -> ErroDownload:
         return ErroDownload("Esse site ou link não é suportado. Use o link de um vídeo ou de uma live já encerrada.")
     # Login e idade: só na linha do erro (ou, sem ela, fora dos avisos), senão um aviso esconde a causa real.
     linhas = baixo.splitlines()
-    causa = "\n".join([l for l in linhas if l.startswith("error")]
+    causa = "\n".join([l for l in linhas if _linha_de_erro(l)]
                       or [l for l in linhas if not l.startswith("warning")])
     if any(t in causa for t in ("sign in", "log in", "login", "confirm your age", "age-restricted", "confirm you", "private video", "members-only")):
         return ErroDownload("O site pede login ou confirmação de idade. Abra o navegador logado no site e "
@@ -167,7 +185,7 @@ def baixar_chat(info: dict, pasta: Path, cookies: str | None = None) -> list[flo
         except ErroDownload as e:
             motivo = str(e)
         if motivo is not None:
-            log.warning("Não consegui baixar o chat; o trabalho continua sem ele. Motivo: %s", motivo)
+            log.warning("Não consegui baixar o chat; o trabalho continua, mas o chat pode estar ausente ou incompleto. Motivo: %s", motivo)
     return _tempos(pasta)
 
 

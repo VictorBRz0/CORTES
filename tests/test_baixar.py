@@ -335,3 +335,57 @@ def test_audio_pela_metade_nao_e_reaproveitado(monkeypatch, tmp_path):
     chamadas = _runner(monkeypatch, fn)
     assert baixar.baixar_audio({"link": "l"}, tmp_path) == tmp_path / "audio.m4a"
     assert len(chamadas) == 1
+
+
+def test_causa_sem_prefixo_aparece_mesmo_com_linha_error(monkeypatch, tmp_path):
+    erro = ("WARNING: um aviso\n[https @ 0x55] Server returned 403 Forbidden\n"
+            "ERROR: ffmpeg exited with code 1")
+    _runner(monkeypatch, lambda a: _ok(erro=erro, codigo=1))
+    with pytest.raises(ErroDownload) as e:
+        baixar.baixar_audio({"link": "l"}, tmp_path)
+    msg = str(e.value)
+    assert "um aviso" in msg and "403 Forbidden" in msg and "ffmpeg exited" in msg
+
+
+def test_linha_error_nao_se_perde_no_meio_de_saida_longa(monkeypatch, tmp_path):
+    erro = "ERROR: causa principal\n" + "linha de saida do ffmpeg\n" * 200 + "Conversion failed!"
+    _runner(monkeypatch, lambda a: _ok(erro=erro, codigo=1))
+    with pytest.raises(ErroDownload) as e:
+        baixar.baixar_audio({"link": "l"}, tmp_path)
+    msg = str(e.value)
+    assert "ERROR: causa principal" in msg and "Conversion failed!" in msg and len(msg) < 900
+
+
+def test_error_do_ffmpeg_nao_conta_como_linha_error(monkeypatch, tmp_path):
+    erro = "[youtube] x: Please log in to continue\nError opening input"
+    _runner(monkeypatch, lambda a: _ok(erro=erro, codigo=1))
+    with pytest.raises(ErroDownload) as e:
+        baixar.baixar_audio({"link": "l"}, tmp_path)
+    assert "pede login" in str(e.value)
+
+
+def test_avisos_cortados_por_linhas_inteiras(monkeypatch, tmp_path):
+    avisos = ["WARNING: aviso %02d %s" % (i, "a" * 80) for i in range(20)]
+    erro = "\n".join(avisos + ["ERROR: falhou"])
+    _runner(monkeypatch, lambda a: _ok(erro=erro, codigo=1))
+    with pytest.raises(ErroDownload) as e:
+        baixar.baixar_audio({"link": "l"}, tmp_path)
+    linhas = str(e.value).splitlines()[1:]
+    assert linhas[-1] == "ERROR: falhou" and avisos[-1] in linhas
+    assert all(l in avisos for l in linhas[:-1]) and len("\n".join(linhas)) <= 800
+
+
+def test_aviso_do_chat_diz_que_pode_estar_incompleto(monkeypatch, tmp_path, caplog):
+    _runner(monkeypatch, lambda a: _ok(erro="ERROR: x", codigo=1))
+    baixar.baixar_chat({"link": "l", "site": "Youtube"}, tmp_path)
+    assert "o chat pode estar ausente ou incompleto" in caplog.text
+
+
+def test_trecho_com_codigo_de_erro_e_arquivo_presente_vira_erro(monkeypatch, tmp_path):
+    def fn(a):
+        (tmp_path / "trechos" / "05.mp4").write_bytes(b"x" * 200000)
+        return _ok(erro="ERROR: interrompido", codigo=1)
+
+    _runner(monkeypatch, fn)
+    with pytest.raises(ErroDownload):
+        baixar.baixar_trecho({"link": "l"}, tmp_path, 5, 100.0, 130.0)
