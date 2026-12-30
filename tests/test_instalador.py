@@ -28,18 +28,52 @@ def test_abrir_ctrl_c_nao_mostra_erro(tmp_path):
     assert "não conseguiu abrir" not in r.stdout
 
 
-def test_instalar_avisa_macos_antigo_e_pode_cancelar(tmp_path):
+def _falsos(tmp_path, versao: str) -> Path:
     falsos = tmp_path / "bin"
-    _executavel(falsos / "sw_vers", 'echo "12.7.4"')
+    _executavel(falsos / "sw_vers", 'echo "%s"' % versao)
     _executavel(falsos / "brew", 'echo "BREW-CHAMADO"; exit 1')
-    r = subprocess.run(["bash", str(RAIZ / "instalar.command")], input="n\n\n", capture_output=True, text=True,
-                       env=dict(os.environ, HOME=str(tmp_path), PATH="%s:%s" % (falsos, os.environ["PATH"])),
-                       timeout=30)
+    _executavel(falsos / "curl", 'echo "CURL-CHAMADO $*"; exit 1')
+    _executavel(falsos / "open", "exit 0")
+    return falsos
+
+
+def _rodar_instalador(tmp_path, falsos: Path, entrada: str):
+    return subprocess.run(["bash", str(RAIZ / "instalar.command")], input=entrada, capture_output=True, text=True,
+                          env=dict(os.environ, HOME=str(tmp_path), PATH="%s:%s" % (falsos, os.environ["PATH"])),
+                          timeout=60)
+
+
+def test_instalar_avisa_macos_11_e_pode_cancelar(tmp_path):
+    r = _rodar_instalador(tmp_path, _falsos(tmp_path, "11.7.10"), "n\n\n")
     assert r.returncode == 0
-    assert "macOS 12.7.4" in r.stdout and "macOS 13" in r.stdout and "cancelada" in r.stdout
-    assert "BREW-CHAMADO" not in r.stdout and "parou por causa de um erro" not in r.stdout
+    assert "macOS 11.7.10" in r.stdout and "macOS 12" in r.stdout and "cancelada" in r.stdout
+    assert "CURL-CHAMADO" not in r.stdout and "parou por causa de um erro" not in r.stdout
 
 
-def test_instalar_instala_deno():
+def test_instalar_no_macos_12_sem_homebrew_e_reaproveita_o_que_ja_tem(tmp_path):
+    """macOS 12.7.6 (o Mac do dono): sem aviso, sem Homebrew, e nada é baixado de novo se já está lá."""
+    casa = tmp_path / ".cortes-virais"
+    for prog in ("ffmpeg", "ffprobe", "deno"):
+        _executavel(casa / "bin" / prog, "exit 0")
+    _executavel(casa / "bin" / "uv", 'echo "UV $*" >> "%s"' % (tmp_path / "uv.log"))
+    _executavel(casa / "venv" / "bin" / "python", "exit 0")
+    r = _rodar_instalador(tmp_path, _falsos(tmp_path, "12.7.6"), "\n")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "Atenção" not in r.stdout and "Tudo pronto" in r.stdout
+    assert "BREW-CHAMADO" not in r.stdout and "CURL-CHAMADO" not in r.stdout
+    log = (tmp_path / "uv.log").read_text(encoding="utf-8")
+    assert "pip install --python" in log and "python install" not in log
+    assert (casa / "config.toml").exists()
+
+
+def test_instalar_nao_usa_homebrew_e_fixa_opencv_para_macos_12():
     texto = (RAIZ / "instalar.command").read_text(encoding="utf-8")
-    assert "brew install ffmpeg deno python@3.12" in texto
+    assert "brew install" not in texto
+    for url in ("astral-sh/uv/releases", "evermeet.cx/ffmpeg/getrelease", "denoland/deno/releases"):
+        assert url in texto
+    assert '"opencv-python-headless>=4.10,<4.11"' in (RAIZ / "pyproject.toml").read_text(encoding="utf-8")
+
+
+def test_abrir_poe_os_programas_baixados_no_path():
+    texto = (RAIZ / "Abrir Cortes Virais.command").read_text(encoding="utf-8")
+    assert 'export PATH="$CASA/bin:' in texto

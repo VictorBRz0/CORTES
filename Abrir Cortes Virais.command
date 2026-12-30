@@ -26,8 +26,8 @@ fi
 
 # shellcheck disable=SC1091
 source "$VENV/bin/activate"
-# Garante que o ffmpeg do Homebrew seja encontrado (Mac Intel: /usr/local; Apple Silicon: /opt/homebrew)
-export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+# ffmpeg, ffprobe e deno baixados pelo instalador ficam em ~/.cortes-virais/bin
+export PATH="$CASA/bin:$PATH:/opt/homebrew/bin:/usr/local/bin"
 # Daqui em diante, parar com Ctrl+C ou fechar a janela é o jeito normal de sair: não é erro.
 trap - ERR
 set +e

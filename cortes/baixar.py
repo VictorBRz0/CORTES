@@ -69,7 +69,7 @@ def _erro_de(r: subprocess.CompletedProcess, o_que: str) -> ErroDownload:
                             "escolha o navegador em cookies (por exemplo, chrome).")
     dica = ""
     if "js runtime" in baixo or "javascript runtime" in baixo or "n challenge" in baixo:
-        dica = "\n\nDica: o YouTube agora exige o deno. Rode de novo o instalar.command (ou: brew install deno)."
+        dica = "\n\nDica: o YouTube agora exige o deno. Dê duplo clique de novo em instalar.command: ele baixa o deno."
     return ErroDownload("Não consegui %s:\n%s%s" % (o_que, _resumo_stderr(erro), dica))
 
 
