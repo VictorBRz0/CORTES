@@ -435,7 +435,7 @@ function montarQuase(d, editavel) {
       status.textContent = "Gerando o corte… isso pode levar alguns minutos.";
       try {
         // `ini` deixa o servidor conferir que o item k ainda é este momento (409 se a lista mudou).
-        const r = await api("POST", "/api/trabalhos/" + d.id + "/quase/" + k + "?" + new URLSearchParams({ ini: String(q.ini) }));
+        const r = await api("POST", "/api/trabalhos/" + d.id + "/quase/" + k + (q.ini == null ? "" : "?" + new URLSearchParams({ ini: String(q.ini) })));
         avisar("Corte gerado e adicionado à lista.");
         estado.detalhe = r.trabalho;
         estado.assinatura = assinaturaDe(r.trabalho);
