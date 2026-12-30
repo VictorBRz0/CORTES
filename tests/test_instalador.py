@@ -95,3 +95,9 @@ def test_instalar_fixa_versoes_conferidas_para_macos_12():
     assert "releases/latest" not in texto
     assert '"$BIN/ffprobe" -version' in texto
     assert "--reinstall-package cortes-virais" in texto
+
+
+def test_deno_que_nao_abre_nao_para_a_instalacao():
+    texto = (RAIZ / "instalar.command").read_text(encoding="utf-8")
+    assert "Pulando o deno" in texto and "o YouTube não vai baixar" in texto
+    assert 'O deno baixado não abriu neste Mac."; false; }' not in texto

@@ -22,6 +22,7 @@ _log = logging.getLogger(__name__)
 
 LIMITE_BYTES = 24 * 1024 * 1024
 TENTATIVAS_EXTRAS = 4
+MINIMO_PEDACO = 0.1  # pedaco com menos audio que isso e ignorado (s)
 FOLGA_DURACAO = 2.0  # pedaco mais curto que o esperado alem disso gera aviso (s)
 ESPERA_MAXIMA = 60.0  # teto de cada espera entre tentativas (s)
 DESISTIR_SE_ESPERA = 300.0  # Retry-After maior que isso: nao adianta insistir agora
@@ -189,10 +190,10 @@ def partir_audio(audio: Path, pasta: Path, max_min: int = 20) -> list[tuple[Path
                 and _medir(saida) == medida):
             _ficha(saida).unlink(missing_ok=True)
             medida = _codificar(exe, audio, saida, inicio, passo)
-            if medida > 0:
+            if medida >= MINIMO_PEDACO:
                 ficha.update(duracao=medida, bytes=saida.stat().st_size)
                 _gravar_atomico(_ficha(saida), json.dumps(ficha))
-        if medida <= 0:
+        if medida < MINIMO_PEDACO:  # sobra de centésimos no fim: a API recusa áudio curto demais
             _log.warning("Sem áudio a partir de %.0f s; trecho ignorado.", inicio)
         else:
             if medida < esperada - FOLGA_DURACAO:

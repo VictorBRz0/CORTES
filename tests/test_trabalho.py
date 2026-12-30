@@ -638,3 +638,28 @@ def test_regerar_e_promover_recusam_sem_escolha(cfg, etapas):
     with pytest.raises(tb.ErroTrabalho, match="rode de novo"):
         tb.promover(tr, 0, cfg)
     assert issubclass(tb.ErroTrabalho, ValueError)  # a página responde 400 com a mensagem
+
+
+def test_trecho_sem_video_e_apagado_para_baixar_de_novo(tmp_path, monkeypatch):
+    """Trecho sem nenhum quadro: o erro sobe e o trecho some, para a próxima tentativa baixar outro."""
+    import cortes.trabalho as tb
+    from cortes.render.montar import TrechoSemVideo
+    from cortes.tipos import Momento
+    trechos = tmp_path / "trechos"
+    trechos.mkdir()
+    arq, meta = trechos / "01.mp4", trechos / "01.json"
+    arq.write_bytes(b"x")
+    meta.write_text("[0, 30]", encoding="utf-8")
+    monkeypatch.setattr(tb, "_trecho", lambda *a: (arq, [0.0, 30.0]))
+    monkeypatch.setattr(tb, "achar_t0", lambda *a, **k: 0.0)
+    monkeypatch.setattr(tb, "_salvar_quadro", lambda *a: None)
+    monkeypatch.setattr(tb, "planos", lambda *a: [])
+    monkeypatch.setattr(tb, "estilo_do_video", lambda p: None)
+
+    def falha(*a, **k):
+        raise TrechoSemVideo("Nenhum quadro")
+    monkeypatch.setattr(tb, "montar", falha)
+    m = _momento(1, 2.0, "t")
+    with pytest.raises(TrechoSemVideo):
+        tb._renderizar(m, "01-t", tmp_path, {}, tmp_path / "a.m4a", [], None)
+    assert not arq.exists() and not meta.exists()

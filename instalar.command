@@ -87,13 +87,18 @@ fi
 # 3. deno (o YouTube exige um motor de JavaScript para liberar o download)
 if [ -x "$BIN/deno" ] && "$BIN/deno" --version >/dev/null 2>&1; then
   echo "[3/6] O deno já está aqui."
+elif [ "${MAIOR_MAC:-0}" -lt 12 ] 2>/dev/null; then
+  echo "[3/6] Pulando o deno: ele não abre nesta versão do macOS (o YouTube não vai baixar)."
 else
   echo "[3/6] Baixando o deno (necessário para baixar do YouTube)…"
   baixar "https://github.com/denoland/deno/releases/download/$VERSAO_DENO/deno-$ARQ-apple-darwin.zip" "$TEMP/deno.zip"
   unzip -o -q "$TEMP/deno.zip" -d "$TEMP"
   cp "$TEMP/deno" "$BIN/deno"
   chmod +x "$BIN/deno"
-  "$BIN/deno" --version >/dev/null || { echo "O deno baixado não abriu neste Mac."; false; }
+  if ! "$BIN/deno" --version >/dev/null 2>&1; then
+    rm -f "$BIN/deno"
+    echo "      Atenção: o deno baixado não abriu neste Mac. O resto funciona, mas o YouTube não vai baixar."
+  fi
 fi
 rm -rf "$TEMP"
 

@@ -35,7 +35,7 @@ from cortes.janelas import montar_janelas
 from cortes.legendas import Bloco, ErroTraducao, blocos_do_corte, traduz
 from cortes.post import link_com_tempo, texto_do_post
 from cortes.render.layout import planos
-from cortes.render.montar import achar_t0, montar
+from cortes.render.montar import TrechoSemVideo, achar_t0, montar
 from cortes.render.recursos import garantir_recursos
 from cortes.render.textos import Estilo, carregar_estilo
 from cortes.sinais import picos_de_chat, picos_de_volume
@@ -221,6 +221,11 @@ def _renderizar(m: Momento, base: str, pasta: Path, info: dict, audio: Path, blo
     try:
         montar(trecho, t0, dur, pls, blocos, m, estilo, parcial, cortes / (base + "-conferir.jpg"))
         os.replace(parcial, saida)
+    except TrechoSemVideo:
+        # O trecho baixado veio sem vídeo: apaga para a próxima tentativa baixar de novo
+        trecho.unlink(missing_ok=True)
+        (pasta / "trechos" / ("%02d.json" % m.n)).unlink(missing_ok=True)
+        raise
     finally:
         parcial.unlink(missing_ok=True)
     _escrever_txt(m, base, cortes, info)

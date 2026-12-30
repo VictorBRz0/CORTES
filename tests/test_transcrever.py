@@ -639,3 +639,8 @@ def test_buraco_nos_tempos_vira_silencio(tmp_path):
 def test_sobra_minuscula_no_fim_nao_e_rejeitada(tmp_path):
     src = _audio_real(tmp_path, 60.3)
     assert len(t.partir_audio(src, tmp_path / "p", max_min=1)) == 2
+
+
+def test_sobra_de_centesimos_no_fim_nao_vira_pedaco():
+    from cortes import transcrever
+    assert transcrever.MINIMO_PEDACO == 0.1

@@ -282,7 +282,7 @@ def _gravar(trecho: Path, t0: float, dur: float, planos: list[Plano], blocos: li
             enc.wait()
         if lido < primeiro:
             Path(saida).unlink(missing_ok=True)
-            raise TrechoSemVideo("Nenhum quadro de vídeo para o corte no trecho %s. Baixe o trecho de novo."
+            raise TrechoSemVideo("Nenhum quadro de vídeo para o corte no trecho %s. Clique em Tentar de novo: o trecho vai ser baixado outra vez."
                                % Path(trecho).name)
         texto = ""
         if enc.returncode != 0:
