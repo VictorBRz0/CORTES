@@ -623,7 +623,7 @@ def test_regerar_e_promover_recusam_com_arquivamento_pendente(cfg, etapas, monke
     monkeypatch.setattr(tb.os, "replace", real)
     tr = tb.Trabalho.carregar(tr.pasta)
     renders = len(etapas["montar"])
-    with pytest.raises(tb.ErroTrabalho, match="não terminou de ser processado; rode de novo antes de regerar"):
+    with pytest.raises(tb.ErroTrabalho, match="não terminou de ser processado; rode de novo antes de mexer nos cortes"):
         tb.regerar(tr, 1, {"titulo": "X"}, cfg)
     with pytest.raises(tb.ErroTrabalho, match="não terminou de ser processado"):
         tb.promover(tr, 0, cfg)
@@ -633,7 +633,7 @@ def test_regerar_e_promover_recusam_com_arquivamento_pendente(cfg, etapas, monke
 def test_regerar_e_promover_recusam_sem_escolha(cfg, etapas):
     tr, _ = _rodar(cfg)
     (tr.pasta / "escolha.json").unlink()
-    with pytest.raises(tb.ErroTrabalho, match="rode de novo antes de regerar"):
+    with pytest.raises(tb.ErroTrabalho, match="rode de novo antes de mexer nos cortes"):
         tb.regerar(tr, 1, {"titulo": "X"}, cfg)
     with pytest.raises(tb.ErroTrabalho, match="rode de novo"):
         tb.promover(tr, 0, cfg)
