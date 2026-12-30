@@ -17,8 +17,8 @@ Funciona a partir do **macOS 12 (Monterey)**, em Mac Intel e Apple Silicon. O ma
 
 1. Baixe o projeto no GitHub (botão verde **Code → Download ZIP**) e abra o ZIP para descompactar. Guarde a pasta onde preferir.
 2. Dê **duplo clique** em `instalar.command`.
-   - O Mac pode bloquear o primeiro clique com a mensagem "desenvolvedor não identificado". Sem problema: clique com o **botão direito** no arquivo, escolha **Abrir** e confirme em **Abrir**. Faça o mesmo na primeira vez com `Abrir Cortes Virais.command`.
-   - Ele baixa o que o programa precisa (Python, ffmpeg, deno e mais alguns arquivos) para dentro da pasta `~/.cortes-virais`. Na primeira vez leva alguns minutos, dependendo da internet.
+   - O Mac pode bloquear o primeiro clique com a mensagem "desenvolvedor não identificado". Sem problema: clique com o **botão direito** no arquivo, escolha **Abrir** e confirme em **Abrir**. Faça o mesmo na primeira vez com `Abrir Cortes Virais.command`. Se não aparecer **Abrir**: Ajustes do Sistema → Privacidade e Segurança → **Abrir Mesmo Assim** (no macOS 12: Preferências do Sistema → Segurança e Privacidade → Geral → **Abrir Mesmo Assim**).
+   - Ele baixa o que o programa precisa (Python, ffmpeg, deno e mais alguns arquivos) principalmente para dentro da pasta `~/.cortes-virais`. Na primeira vez leva alguns minutos, dependendo da internet.
 3. Na primeira instalação, um arquivo de texto abre no fim para você colar as chaves (veja a próxima seção).
 
 Se der erro, o instalador explica na própria janela. Pode dar duplo clique de novo: ele continua de onde parou.
@@ -32,7 +32,7 @@ As chaves são como senhas que deixam o programa usar dois serviços. Você prec
 
 Cole cada chave entre as aspas no arquivo que o instalador abriu, no lugar do texto `COLE_AQUI...`. Salve com **Cmd+S** e feche. Nunca mostre suas chaves para ninguém.
 
-Para abrir o arquivo de novo: no Finder, aperte **Cmd+Shift+G**, digite `~/.cortes-virais` e aperte Enter. Depois abra o `config.toml` com o **Editor de Texto**. (Enquanto o arquivo ainda tiver o texto `COLE_AQUI`, o `Abrir Cortes Virais.command` abre ele sozinho.)
+Para abrir o arquivo de novo: no Finder, aperte **Cmd+Shift+G**, digite `~/.cortes-virais` e aperte Enter. Depois, no `config.toml`, use botão direito → **Abrir com** → **Editor de Texto**. (Enquanto o arquivo ainda tiver o texto `COLE_AQUI`, o `Abrir Cortes Virais.command` abre ele sozinho.)
 
 ## Usar
 
@@ -78,7 +78,7 @@ Para mudar um corte já feito, mude também alguma coisa nele (o título, por ex
 Cada serviço cobra direto na sua conta. Não há assinatura do programa.
 
 - **Transcrição (Groq):** no plano gratuito não há cobrança, mas há limite de uso (veja abaixo). No plano pago, cerca de **US$ 0,04 por hora de áudio**, ou seja, uns **US$ 0,16 por live de 4 horas**.
-- **Claude** (Anthropic): normalmente **centavos de dólar por live**. Depende do tamanho do vídeo. Legendas traduzidas gastam um pouco mais. O valor da página é só da transcrição; o gasto do Claude aparece na sua conta da Anthropic.
+- **Claude** (Anthropic): Ainda não medimos; numa live longa pode chegar perto de um dólar. Confira o gasto na conta da Anthropic depois do primeiro vídeo. Legendas traduzidas gastam um pouco mais. O valor da página é só da transcrição; o gasto do Claude aparece na sua conta da Anthropic.
 
 ### Limite do plano gratuito do Groq
 
@@ -88,7 +88,7 @@ Uma live longa pode passar do limite. Aí aparece a mensagem:
 
 > Limite de uso do Groq atingido. Já salvei o que foi transcrito; tente de novo em cerca de X min.
 
-Não se preocupe. Espere o tempo indicado e clique em **Tentar de novo**. O programa continua de onde parou. Numa live de 4 horas, isso é esperado no plano gratuito.
+Não se preocupe. Espere o tempo indicado e clique em **Tentar de novo**. O programa continua de onde parou. Numa live de 4 horas, isso pode acontecer no plano gratuito.
 
 ## Dicas
 
@@ -98,8 +98,8 @@ Não se preocupe. Espere o tempo indicado e clique em **Tentar de novo**. O prog
 
 ## Problemas comuns
 
-- **"Desenvolvedor não identificado" / o arquivo não abre:** botão direito no arquivo → **Abrir** → **Abrir**.
-- **Falta a chave / chave recusada:** abra o `config.toml` (veja "As chaves"). Confira se as duas chaves estão entre aspas, sem espaços sobrando. Salve e recarregue a página.
+- **"Desenvolvedor não identificado" / o arquivo não abre:** botão direito no arquivo → **Abrir** → **Abrir**. Se não aparecer **Abrir**: Ajustes do Sistema → Privacidade e Segurança → **Abrir Mesmo Assim** (no macOS 12: Preferências do Sistema → Segurança e Privacidade → Geral → **Abrir Mesmo Assim**).
+- **Falta a chave / chave recusada:** abra o `config.toml` (veja "As chaves"). Confira se as duas chaves estão entre aspas, sem espaços sobrando. Salve, recarregue a página e clique em **Tentar de novo** (se algum trabalho parou com erro).
 - **"A Anthropic devolveu um erro" ou "recusou por limite de uso ou de crédito":** confira se ainda há crédito na sua conta da Anthropic. Se houver, espere alguns minutos e tente de novo.
 - **Limite de uso do Groq atingido:** espere o tempo da mensagem e clique em **Tentar de novo** (veja "Custos").
 - **A página não abre sozinha:** com a janela do Terminal aberta, entre em `http://127.0.0.1:8765` no navegador.
