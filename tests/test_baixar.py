@@ -213,3 +213,125 @@ def test_chat_que_demora_nao_para_o_trabalho(monkeypatch, tmp_path):
 
     monkeypatch.setattr(baixar, "_rodar", lento)
     assert baixar.baixar_chat({"link": "l", "site": "Youtube"}, tmp_path) == []
+
+
+@pytest.mark.parametrize("erro", [
+    "WARNING: [youtube] Sign in to get better formats\nERROR: [youtube] x: Video unavailable",
+    "WARNING: [youtube] Skipping client that requires login\nTraceback (most recent call last):\nOSError: disk full",
+])
+def test_aviso_com_palavra_de_login_nao_esconde_o_erro(monkeypatch, tmp_path, erro):
+    _runner(monkeypatch, lambda a: _ok(erro=erro, codigo=1))
+    with pytest.raises(ErroDownload) as e:
+        baixar.baixar_audio({"link": "l"}, tmp_path)
+    msg = str(e.value)
+    assert "pede login" not in msg
+    assert erro.splitlines()[-1] in msg
+
+
+@pytest.mark.parametrize("erro", [
+    "WARNING: aviso qualquer\nERROR: [youtube] x: Private video",
+    "WARNING: aviso qualquer\n[youtube] x: Please log in to continue",
+])
+def test_login_real_continua_detectado_com_avisos(monkeypatch, tmp_path, erro):
+    _runner(monkeypatch, lambda a: _ok(erro=erro, codigo=1))
+    with pytest.raises(ErroDownload) as e:
+        baixar.baixar_audio({"link": "l"}, tmp_path)
+    assert "pede login" in str(e.value)
+
+
+@pytest.mark.parametrize("causa", [
+    'Traceback (most recent call last):\n  File "a.py", line 1\nKeyError: \'formats\'',
+    "[https @ 0x55] Server returned 403 Forbidden\nConversion failed!",
+])
+def test_causa_sem_prefixo_aparece_junto_dos_avisos(monkeypatch, tmp_path, causa):
+    erro = "WARNING: [youtube] um aviso\n" + causa
+    _runner(monkeypatch, lambda a: _ok(erro=erro, codigo=1))
+    with pytest.raises(ErroDownload) as e:
+        baixar.baixar_audio({"link": "l"}, tmp_path)
+    msg = str(e.value)
+    assert "um aviso" in msg and causa in msg
+
+
+def test_resumo_longo_guarda_aviso_e_final_da_causa(monkeypatch, tmp_path):
+    erro = ("WARNING: um aviso " + "a" * 2000 + " fim do aviso\n"
+            + "linha de saida do ffmpeg\n" * 200 + "Conversion failed!\n"
+            + "WARNING: ultimo aviso")
+    _runner(monkeypatch, lambda a: _ok(erro=erro, codigo=1))
+    with pytest.raises(ErroDownload) as e:
+        baixar.baixar_audio({"link": "l"}, tmp_path)
+    msg = str(e.value)
+    assert "Conversion failed!" in msg and "ultimo aviso" in msg
+    assert len(msg) < 900
+
+
+def test_chat_com_erro_do_ytdlp_registra_o_motivo(monkeypatch, tmp_path, caplog):
+    _runner(monkeypatch, lambda a: _ok(erro="ERROR: HTTP Error 500", codigo=1))
+    assert baixar.baixar_chat({"link": "l", "site": "Youtube"}, tmp_path) == []
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
+    assert "chat" in caplog.text and "HTTP Error 500" in caplog.text
+
+
+def test_chat_com_tempo_esgotado_registra_o_motivo(monkeypatch, tmp_path, caplog):
+    def lento(args, timeout=None):
+        raise ErroDownload("O download demorou demais")
+
+    monkeypatch.setattr(baixar, "_rodar", lento)
+    assert baixar.baixar_chat({"link": "l", "site": "Youtube"}, tmp_path) == []
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
+    assert "demorou demais" in caplog.text
+
+
+def test_chat_sem_replay_nao_registra_aviso(monkeypatch, tmp_path, caplog):
+    _runner(monkeypatch, lambda a: _ok(erro="WARNING: There are no subtitles for the requested languages"))
+    assert baixar.baixar_chat({"link": "l", "site": "Youtube"}, tmp_path) == []
+    assert caplog.records == []
+
+
+def test_chat_twitch_rechat(monkeypatch, tmp_path):
+    def fn(a):
+        msgs = [{"content_offset_seconds": 12.5}, {"content_offset_seconds": 3}]
+        (tmp_path / "chat.rechat.json").write_text(json.dumps(msgs), encoding="utf-8")
+        return _ok()
+
+    chamadas = _runner(monkeypatch, fn)
+    assert baixar.baixar_chat({"link": "l", "site": "TwitchVod"}, tmp_path) == [3.0, 12.5]
+    i = chamadas[0].index("--sub-langs")
+    assert chamadas[0][i + 1] == "rechat"
+
+
+def test_trecho_folga_dos_dois_lados(monkeypatch, tmp_path):
+    def fn(a):
+        (tmp_path / "trechos" / "02.mp4").write_bytes(b"x" * 200000)
+        return _ok()
+
+    chamadas = _runner(monkeypatch, fn)
+    baixar.baixar_trecho({"link": "l"}, tmp_path, 2, 100.0, 130.0)
+    i = chamadas[0].index("--download-sections")
+    assert chamadas[0][i + 1] == "*0:01:38-0:02:12"
+
+
+@pytest.mark.parametrize("codigo", [0, 1])  # 0: o yt-dlp diz que deu certo, mas nao gerou o arquivo
+def test_trecho_falha_vira_erro(monkeypatch, tmp_path, codigo):
+    _runner(monkeypatch, lambda a: _ok(erro="ERROR: ffmpeg exited with code 1", codigo=codigo))
+    with pytest.raises(ErroDownload) as e:
+        baixar.baixar_trecho({"link": "l"}, tmp_path, 4, 100.0, 130.0)
+    assert "baixar o trecho 4" in str(e.value) and "ffmpeg exited" in str(e.value)
+
+
+def test_audio_reaproveitado(monkeypatch, tmp_path):
+    (tmp_path / "audio.m4a").write_bytes(b"x")
+    chamadas = _runner(monkeypatch, lambda a: _ok())
+    assert baixar.baixar_audio({"link": "l"}, tmp_path) == tmp_path / "audio.m4a"
+    assert chamadas == []
+
+
+def test_audio_pela_metade_nao_e_reaproveitado(monkeypatch, tmp_path):
+    (tmp_path / "audio.m4a.part").write_bytes(b"x")
+
+    def fn(a):
+        (tmp_path / "audio.m4a").write_bytes(b"x")
+        return _ok()
+
+    chamadas = _runner(monkeypatch, fn)
+    assert baixar.baixar_audio({"link": "l"}, tmp_path) == tmp_path / "audio.m4a"
+    assert len(chamadas) == 1

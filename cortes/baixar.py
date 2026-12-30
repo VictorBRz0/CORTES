@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -19,6 +20,8 @@ TEMPO_INFO = 120
 TEMPO_AUDIO = 3 * 3600
 TEMPO_TRECHO = 30 * 60
 TEMPO_CHAT = 30 * 60
+
+log = logging.getLogger(__name__)
 
 
 class ErroDownload(Exception):
@@ -54,9 +57,17 @@ def _ytdlp(args: list[str], cookies: str | None, timeout: float) -> subprocess.C
 
 
 def _resumo_stderr(erro: str) -> str:
-    """Fica so com as linhas de aviso e erro (sem o progresso); se nao houver nenhuma, tudo."""
-    linhas = [l for l in erro.splitlines() if l.startswith(("WARNING", "ERROR"))]
-    return ("\n".join(linhas) if linhas else erro)[-800:]
+    """Avisos e erros, sem o progresso. Sem linha ERROR, a causa não tem prefixo (traceback do Python,
+    saída do ffmpeg): junta aos avisos o final do resto do stderr.
+    """
+    linhas = erro.splitlines()
+    avisos = [l for l in linhas if l.startswith("WARNING")]
+    if any(l.startswith("ERROR") for l in linhas):
+        return "\n".join(l for l in linhas if l.startswith(("WARNING", "ERROR")))[-800:]
+    final = "\n".join(l for l in linhas if not l.startswith("WARNING"))[-500:]
+    if not avisos or not final:
+        return erro[-800:]
+    return "\n".join(avisos)[-(799 - len(final)):] + "\n" + final
 
 
 def _erro_de(r: subprocess.CompletedProcess, o_que: str) -> ErroDownload:
@@ -64,7 +75,11 @@ def _erro_de(r: subprocess.CompletedProcess, o_que: str) -> ErroDownload:
     baixo = erro.lower()
     if "unsupported url" in baixo:
         return ErroDownload("Esse site ou link não é suportado. Use o link de um vídeo ou de uma live já encerrada.")
-    if any(t in baixo for t in ("sign in", "log in", "login", "confirm your age", "age-restricted", "confirm you", "private video", "members-only")):
+    # Login e idade: só na linha do erro (ou, sem ela, fora dos avisos), senão um aviso esconde a causa real.
+    linhas = baixo.splitlines()
+    causa = "\n".join([l for l in linhas if l.startswith("error")]
+                      or [l for l in linhas if not l.startswith("warning")])
+    if any(t in causa for t in ("sign in", "log in", "login", "confirm your age", "age-restricted", "confirm you", "private video", "members-only")):
         return ErroDownload("O site pede login ou confirmação de idade. Abra o navegador logado no site e "
                             "escolha o navegador em cookies (por exemplo, chrome).")
     dica = ""
@@ -146,10 +161,13 @@ def baixar_chat(info: dict, pasta: Path, cookies: str | None = None) -> list[flo
         pasta.mkdir(parents=True, exist_ok=True)
         lingua = {"Youtube": "live_chat", "TwitchVod": "rechat"}.get(info.get("site") or "", "live_chat")
         try:  # melhor esforco: chat que falha ou demora nunca para o trabalho
-            _ytdlp(["--skip-download", "--write-subs", "--sub-langs", lingua,
-                    "-o", str(pasta / "chat"), info["link"]], cookies, TEMPO_CHAT)
-        except ErroDownload:
-            pass
+            r = _ytdlp(["--skip-download", "--write-subs", "--sub-langs", lingua,
+                        "-o", str(pasta / "chat"), info["link"]], cookies, TEMPO_CHAT)
+            motivo = _resumo_stderr((r.stderr or "").strip()) if r.returncode else None
+        except ErroDownload as e:
+            motivo = str(e)
+        if motivo is not None:
+            log.warning("Não consegui baixar o chat; o trabalho continua sem ele. Motivo: %s", motivo)
     return _tempos(pasta)
 
 
