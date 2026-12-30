@@ -1,9 +1,10 @@
 #!/bin/bash
 # Instalador do Cortes Virais para Mac. Pode rodar de novo sem medo: ele só completa o que falta.
-# Não usa Homebrew nem pede senha: baixa versões prontas que funcionam a partir do macOS 12.
+# Não usa Homebrew e não pede senha (só no Apple Silicon sem Rosetta): baixa versões prontas a partir do macOS 12.
 cd "$(dirname "$0")" || exit 1
 PASTA_REPO="$(pwd)"
 set -e
+TEMP=""
 trap 'rm -rf "${TEMP:-/nonexistent}"; echo; echo "============================================================"; echo "A instalação parou por causa de um erro (veja as últimas linhas acima)."; echo "Você pode dar duplo clique em instalar.command de novo: ele continua de onde parou."; echo "Se o erro se repetir, mande uma foto desta janela para quem te ajuda."; echo "============================================================"; read -r -p "Aperte Enter para fechar." _' ERR
 
 CASA="$HOME/.cortes-virais"
@@ -100,7 +101,7 @@ rm -rf "$TEMP"
 echo "[4/6] Preparando o programa (pode levar alguns minutos na primeira vez)…"
 export UV_PYTHON_INSTALL_DIR="$CASA/python"
 # Refaz o ambiente se ele não roda, não é Python 3.12 ou veio do instalador antigo (Python do Homebrew)
-if ! { [ -x "$VENV/bin/python" ] && "$VENV/bin/python" -c "import sys; assert sys.version_info[:2] == (3, 12); assert sys.base_prefix.startswith('$CASA/python')" >/dev/null 2>&1; }; then
+if ! { [ -x "$VENV/bin/python" ] && "$VENV/bin/python" -c "import sys; assert sys.version_info[:2] == (3, 12); assert sys.base_prefix.startswith(sys.argv[1])" "$CASA/python" >/dev/null 2>&1; }; then
   rm -rf "$VENV"
   "$BIN/uv" python install 3.12
   "$BIN/uv" venv --python 3.12 "$VENV"

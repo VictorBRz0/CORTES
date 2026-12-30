@@ -6,7 +6,7 @@ Uma ferramenta que roda no seu Mac. Você cola o link de uma live (ou de um víd
 
 ## Instalar (só na primeira vez)
 
-Funciona a partir do **macOS 12 (Monterey)**, em Mac Intel e Apple Silicon. Não precisa de Homebrew nem da senha do Mac.
+Funciona a partir do **macOS 12 (Monterey)**, em Mac Intel e Apple Silicon. Não precisa de Homebrew nem da senha do Mac (só um Mac Apple Silicon sem Rosetta pode pedir a senha uma vez).
 
 1. Baixe o projeto no GitHub (botão verde **Code → Download ZIP**) e abra o ZIP para descompactar. Guarde a pasta onde preferir.
 2. Dê **duplo clique** em `instalar.command`.
